@@ -15,6 +15,7 @@ internal class GarminAdbSessionRetirement(
     private val wakeIdleListener: ((Closeable?) -> Unit) -> Unit,
     private val schedule: (Long, () -> Unit) -> Unit,
     private val clock: () -> Long,
+    private val isWriting: () -> Boolean = { false },
 ) {
     fun stop(complete: (GarminTransportError?) -> Unit) {
         val deadline = clock() + RETIREMENT_TIMEOUT_MS
@@ -35,7 +36,8 @@ internal class GarminAdbSessionRetirement(
         fun poll() {
             if (completion.isCompleted) return
             try {
-                if (!isActive()) {
+                val listenerActive = isActive()
+                if (!listenerActive && !isWriting()) {
                     finish(null)
                     return
                 }
@@ -43,10 +45,14 @@ internal class GarminAdbSessionRetirement(
                     finish(GarminTransportError("timeout", "Garmin simulator transport did not shut down."))
                     return
                 }
-                if (!disconnectRequested && isConnected()) {
+                if (listenerActive && !disconnectRequested && isConnected()) {
                     disconnectRequested = true
                     disconnect()
-                } else if (!disconnectRequested && !wakeInProgress && wakeSocket == null) {
+                } else if (listenerActive && !disconnectRequested && !isWriting() &&
+                    !wakeInProgress && wakeSocket == null
+                ) {
+                    // The SDK write uses the singleton client. Do not put a
+                    // wakeup socket in its path while the write can still run.
                     wakeInProgress = true
                     wakeIdleListener { socket ->
                         if (completion.isCompleted) {

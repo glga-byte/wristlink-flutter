@@ -140,7 +140,7 @@ class GarminEngineBindingTest {
             supportsTethered = true,
             activeSession = { owner.state.session },
             beginAdmission = { session, token, id, message ->
-                owner.beginSend(engine, session, token, id, message)
+                owner.beginSend(engine, session, token, id, message) != null
             },
         )
     }

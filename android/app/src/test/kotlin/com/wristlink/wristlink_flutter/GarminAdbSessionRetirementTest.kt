@@ -78,6 +78,42 @@ class GarminAdbSessionRetirementTest {
         assertEquals(0, harness.wakeups)
     }
 
+    @Test
+    fun stoppedListenerWaitsForWriteBeforeContinuingWithReplacement() {
+        val harness = Harness(connected = true)
+        harness.writing = true
+        harness.stop()
+        harness.active = false
+        harness.advance(100)
+        assertEquals(1, harness.disconnects)
+        assertTrue(harness.results.isEmpty())
+        harness.writing = false
+        harness.advance(200)
+        assertNull(harness.results.single())
+    }
+
+    @Test
+    fun writeThatDoesNotReturnPreventsReplacement() {
+        val harness = Harness(active = false)
+        harness.writing = true
+        harness.stop()
+        harness.advance(7000)
+        assertEquals("timeout", harness.results.single()?.code)
+        assertEquals(0, harness.wakeups)
+    }
+
+    @Test
+    fun idleListenerWakeupCannotBecomeTheClientOfAnOutstandingWrite() {
+        val harness = Harness()
+        harness.writing = true
+        harness.stop()
+        harness.advance(100)
+        assertEquals(0, harness.wakeups)
+        harness.writing = false
+        harness.advance(200)
+        assertEquals(1, harness.wakeups)
+    }
+
     private class Harness(
         var connected: Boolean = false,
         var active: Boolean = true,
@@ -87,6 +123,7 @@ class GarminAdbSessionRetirementTest {
         var disconnects = 0
         var wakeClosed = false
         var failDisconnect = false
+        var writing = false
         val results = mutableListOf<GarminTransportError?>()
         val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
         var finishWake: (Closeable?) -> Unit = {}
@@ -104,6 +141,7 @@ class GarminAdbSessionRetirementTest {
             },
             schedule = { delay, task -> scheduled.add(now + delay to task) },
             clock = { now },
+            isWriting = { writing },
         )
 
         fun stop() = retirement.stop(results::add)

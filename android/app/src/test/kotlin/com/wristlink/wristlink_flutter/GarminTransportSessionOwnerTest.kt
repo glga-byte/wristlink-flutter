@@ -187,14 +187,16 @@ class GarminTransportSessionOwnerTest {
         val session = harness.owner.load().session
         val token = harness.acquire(harness.foreground, session, deadline = 100)!!
         harness.advance(100)
-        assertFalse(harness.owner.beginSend(harness.foreground, session, token, DEVICE_ID, "message-1"))
+        assertNull(harness.owner.beginSend(harness.foreground, session, token, DEVICE_ID, "message-1"))
         val activeToken = harness.acquire(harness.foreground, session, deadline = 200)!!
-        assertTrue(harness.owner.beginSend(harness.foreground, session, activeToken, DEVICE_ID, "message-1"))
-        assertFalse(harness.owner.beginSend(harness.foreground, session, activeToken, DEVICE_ID, "message-1"))
+        val admission = harness.owner.beginSend(harness.foreground, session, activeToken, DEVICE_ID, "message-1")!!
+        assertTrue(admission.isValid())
+        assertNull(harness.owner.beginSend(harness.foreground, session, activeToken, DEVICE_ID, "message-1"))
         harness.owner.changeMode(harness.foreground, GarminConnectionMode.TETHERED) {}
         assertTrue(harness.owner.release(harness.foreground, session, activeToken))
         harness.completeReplacement()
-        assertFalse(harness.owner.beginSend(harness.foreground, session, activeToken, DEVICE_ID, "message-1"))
+        assertFalse(admission.isValid())
+        assertNull(harness.owner.beginSend(harness.foreground, session, activeToken, DEVICE_ID, "message-1"))
     }
 
     @Test

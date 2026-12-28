@@ -379,6 +379,7 @@ void main() {
       'deviceUnavailable': GarminSendErrorCode.deviceUnavailable,
       'appNotInstalled': GarminSendErrorCode.appNotInstalled,
       'transportTimeout': GarminSendErrorCode.transportTimeout,
+      'transportOutcomeUnknown': GarminSendErrorCode.transportOutcomeUnknown,
       'invalidDeviceId': GarminSendErrorCode.invalidDeviceId,
       'unsupportedPlatform': GarminSendErrorCode.unsupportedPlatform,
       'nativeFailure': GarminSendErrorCode.nativeFailure,

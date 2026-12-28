@@ -125,6 +125,12 @@ class DeliveryRetryPolicy {
           message: error.message,
           isTransient: true,
         ),
+        GarminSendErrorCode.transportOutcomeUnknown => const SendQueueFailure(
+          code: SendQueueFailureCode.deliveryOutcomeUnknown,
+          message:
+              'Delivery may have reached the watch. Retry explicitly to avoid an unintended duplicate.',
+          isTransient: false,
+        ),
         GarminSendErrorCode.appNotInstalled => SendQueueFailure(
           code: SendQueueFailureCode.companionMissing,
           message: error.message,
@@ -559,7 +565,25 @@ class SendQueueDeliveryCoordinator {
         }
         final current = await _findClaimedAttempt(claimed);
         if (current != null) {
-          await _applyTransportFailure(current, _retryPolicy.classify(error));
+          final failure = _retryPolicy.classify(error);
+          if (waiter != null &&
+              failure.code == SendQueueFailureCode.deliveryOutcomeUnknown) {
+            // The socket may have written bytes. Keep the existing durable
+            // deadline and accept only a matching watch acknowledgement.
+            await _waitForAcknowledgement(
+              claimed: claimed,
+              waiter: waiter,
+              deadline:
+                  current.acknowledgementDeadline ??
+                  claimed.updatedAt.add(
+                    _retryPolicy.interruptedSendRecoveryWindow,
+                  ),
+              executionDeadline: executionDeadline,
+              timeoutFailure: failure,
+            );
+          } else {
+            await _applyTransportFailure(current, failure);
+          }
         }
         return;
       }
@@ -624,6 +648,12 @@ class SendQueueDeliveryCoordinator {
     required Completer<_ReceivedAcknowledgement> waiter,
     required DateTime deadline,
     required DateTime? executionDeadline,
+    SendQueueFailure timeoutFailure = const SendQueueFailure(
+      code: SendQueueFailureCode.acknowledgementTimeout,
+      message:
+          'The watch did not acknowledge the point. Retry explicitly if it was not received.',
+      isTransient: false,
+    ),
   }) async {
     final remaining = deadline.difference(_clock().toUtc());
     final executionRemaining = executionDeadline?.difference(_clock().toUtc());
@@ -657,12 +687,7 @@ class SendQueueDeliveryCoordinator {
       current.copyWith(
         status: SendQueueStatus.failed,
         updatedAt: _clock().toUtc(),
-        failure: const SendQueueFailure(
-          code: SendQueueFailureCode.acknowledgementTimeout,
-          message:
-              'The watch did not acknowledge the point. Retry explicitly if it was not received.',
-          isTransient: false,
-        ),
+        failure: timeoutFailure,
         clearNextAttemptAt: true,
         clearAcknowledgementDeadline: true,
       ),

@@ -38,6 +38,22 @@ internal data class GarminTransportReplacement(
     val selected: GarminTransportSession,
 )
 
+/** An admission deadline also read by the tethered socket worker. */
+internal class GarminSendAdmission(deadline: Long, private val clock: () -> Long) {
+    @Volatile
+    private var deadline: Long? = deadline
+
+    fun isValid(): Boolean = deadline?.let { clock() < it } == true
+
+    fun renew(deadline: Long) {
+        this.deadline = deadline
+    }
+
+    fun revoke() {
+        deadline = null
+    }
+}
+
 /** Process-wide session and admission state, called only on the main thread. */
 internal class GarminTransportSessionOwner<Engine : Any>(
     private val preference: GarminTransportModePreference,
@@ -114,7 +130,7 @@ internal class GarminTransportSessionOwner<Engine : Any>(
             return null
         }
         val token = (++nextToken).toString()
-        val admission = Admission(engine, session, deviceId, messageId, deadline)
+        val admission = Admission(engine, session, deviceId, messageId, deadline, GarminSendAdmission(deadline, clock))
         admissions[token] = admission
         schedule(token, admission)
         return token
@@ -125,6 +141,7 @@ internal class GarminTransportSessionOwner<Engine : Any>(
         val admission = matchingAdmission(engine, session, token) ?: return false
         if (deadline <= clock()) return false
         admission.deadline = deadline
+        admission.sendAdmission.renew(deadline)
         schedule(token, admission)
         return true
     }
@@ -132,8 +149,7 @@ internal class GarminTransportSessionOwner<Engine : Any>(
     fun release(engine: Engine, session: GarminTransportSession, token: String): Boolean {
         expireDueAdmissions()
         val admission = matchingAdmission(engine, session, token) ?: return false
-        admissions.remove(token)
-        admission.expiry?.cancel()
+        removeAdmission(token)
         advanceTransition()
         return true
     }
@@ -156,18 +172,21 @@ internal class GarminTransportSessionOwner<Engine : Any>(
         token: String,
         deviceId: String,
         messageId: String,
-    ): Boolean {
-        if (!ownsAdmission(engine, session, token, deviceId, messageId)) return false
+    ): GarminSendAdmission? {
+        if (!ownsAdmission(engine, session, token, deviceId, messageId)) return null
         val admission = admissions.getValue(token)
-        if (admission.sendStarted) return false
+        if (admission.sendStarted) return null
         admission.sendStarted = true
-        return true
+        return admission.sendAdmission
     }
 
     fun detach(engine: Engine) {
         // Detached senders can have durable sending rows. Retain their leases
         // until the original recovery deadline, with no ability to send/update.
-        admissions.values.filter { it.engine === engine }.forEach { it.detached = true }
+        admissions.values.filter { it.engine === engine }.forEach {
+            it.detached = true
+            it.sendAdmission.revoke()
+        }
         if (transition?.engine === engine) transition?.complete = null
         expireDueAdmissions()
     }
@@ -244,8 +263,14 @@ internal class GarminTransportSessionOwner<Engine : Any>(
     private fun expireDueAdmissions() {
         val now = clock()
         val expiredTokens = admissions.filterValues { it.deadline <= now }.keys
-        expiredTokens.forEach { token -> admissions.remove(token)?.expiry?.cancel() }
+        expiredTokens.forEach(::removeAdmission)
         advanceTransition()
+    }
+
+    private fun removeAdmission(token: String) {
+        val admission = admissions.remove(token) ?: return
+        admission.sendAdmission.revoke()
+        admission.expiry?.cancel()
     }
 
     private fun updateState(newState: GarminTransportState) {
@@ -260,6 +285,7 @@ internal class GarminTransportSessionOwner<Engine : Any>(
         val deviceId: String,
         val messageId: String,
         var deadline: Long,
+        val sendAdmission: GarminSendAdmission,
         var detached: Boolean = false,
         var sendStarted: Boolean = false,
         var expiry: GarminSendTimeout? = null,

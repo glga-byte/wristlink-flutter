@@ -445,6 +445,77 @@ void main() {
   });
 
   group('DEV transport admission', () {
+    for (final acknowledged in [true, false]) {
+      test(
+        'uncertain tethered write ${acknowledged ? 'can be acknowledged' : 'requires explicit retry at expiry'}',
+        () async {
+          var now = DateTime.utc(2026, 8, 20, 12);
+          final deadline = now.add(const Duration(seconds: 30));
+          final target = _sessionDevice(GarminConnectionMode.tethered, 1);
+          final repository = _MemoryQueueRepository();
+          final record = _pointRecord(_id(1), now, deviceId: target.id);
+          await repository.enqueue(record);
+          final mode = _LeaseModeGateway(target.transportSession!, () => now);
+          final acknowledgements = _FakeAcknowledgementGateway();
+          final waiting = Completer<void>();
+          final timeElapsed = Completer<void>();
+          final send = _FakeSendGateway((_, _) async {
+            throw const GarminSendError(
+              GarminSendErrorCode.transportOutcomeUnknown,
+              'The Garmin simulator write may have reached the watch.',
+            );
+          });
+          final coordinator = SendQueueDeliveryCoordinator(
+            repository: repository,
+            deviceDirectory: _FakeDeviceDirectory([target]),
+            sendGateway: send,
+            acknowledgementGateway: acknowledgements,
+            transportModeGateway: mode,
+            clock: () => now,
+            delay: (duration) {
+              expect(now.add(duration), deadline);
+              waiting.complete();
+              return timeElapsed.future;
+            },
+          );
+          await coordinator.start();
+          final drain = coordinator.requestDrain(QueueDrainTrigger.submission);
+          await waiting.future;
+          final sending = (await repository.findById(record.id))!;
+          expect(sending.status, SendQueueStatus.sending);
+          expect(sending.acknowledgementDeadline, deadline);
+          expect(mode.active.values, [deadline]);
+
+          if (acknowledged) {
+            acknowledgements.add(
+              _ack(record.id, WatchAcknowledgementStatus.accepted),
+            );
+          } else {
+            now = deadline;
+            timeElapsed.complete();
+          }
+          await drain;
+          final settled = (await repository.findById(record.id))!;
+          expect(
+            settled.status,
+            acknowledged ? SendQueueStatus.sent : SendQueueStatus.failed,
+          );
+          expect(
+            settled.failure?.code,
+            acknowledged ? null : SendQueueFailureCode.deliveryOutcomeUnknown,
+          );
+          expect(settled.id, record.id);
+          expect(settled.deviceId, record.deviceId);
+          expect(mode.active, isEmpty);
+          await coordinator.requestDrain(QueueDrainTrigger.deviceReadiness);
+          expect(send.callCount, 1);
+          if (!timeElapsed.isCompleted) timeElapsed.complete();
+          await coordinator.dispose();
+          await acknowledgements.close();
+        },
+      );
+    }
+
     for (final startingMode in GarminConnectionMode.values) {
       test(
         'switches from ${startingMode.name} after durable acknowledgement',

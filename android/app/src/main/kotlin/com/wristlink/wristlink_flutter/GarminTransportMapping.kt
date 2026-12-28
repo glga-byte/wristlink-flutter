@@ -5,7 +5,14 @@ import com.garmin.android.connectiq.ConnectIQ
 internal data class GarminTransportError(
     val code: String,
     val message: String,
-)
+) {
+    companion object {
+        fun uncertainSend() = GarminTransportError(
+            "transportOutcomeUnknown",
+            "The Garmin simulator write may have reached the watch.",
+        )
+    }
+}
 
 internal object GarminTransportMapping {
     fun rawMessageMaps(messages: List<Any>): List<Map<*, *>> {
@@ -133,6 +140,12 @@ internal class GarminSendCoordinator<Device, App>(
         completion: (GarminTransportError?) -> Unit,
     ) -> Unit,
     private val mapThrownError: (Throwable) -> GarminTransportError,
+    private val sendTethered: ((
+        device: Device,
+        app: App,
+        message: Map<*, *>,
+        completion: (GarminTransportError?) -> Unit,
+    ) -> Unit)? = null,
 ) {
     fun execute(arguments: Any?, completion: (GarminTransportError?) -> Unit) {
         val sendArguments = GarminSendArguments.from(arguments)
@@ -181,6 +194,10 @@ internal class GarminSendCoordinator<Device, App>(
                     )
                 },
             )
+            return
+        }
+        if (sendArguments.mode == GarminConnectionMode.TETHERED && sendTethered != null) {
+            sendTethered.invoke(device, app, sendArguments.message, completion)
             return
         }
 

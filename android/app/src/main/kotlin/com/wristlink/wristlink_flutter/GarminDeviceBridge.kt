@@ -20,6 +20,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.IdentityHashMap
+import java.util.concurrent.Executors
 
 internal class GarminDeviceBridge(
     context: Context,
@@ -31,6 +32,7 @@ internal class GarminDeviceBridge(
     private var sdkSession: GarminTransportSession? = null
     private var sdkInitialization = GarminSdkInitializationOwner()
     private var sdkNeedsRecovery = false
+    private var tetheredConnection = GarminTetheredConnection()
     private val deviceQueries = GarminDeviceQueryOwner(GarminTransportSnapshot())
     private val pendingDeviceRequests = mutableListOf<PendingDeviceRequest>()
     private val registeredDeviceEvents = mutableMapOf<Long, RegisteredDeviceEvent>()
@@ -42,6 +44,13 @@ internal class GarminDeviceBridge(
     private val acknowledgementEventSinks =
         IdentityHashMap<BinaryMessenger, EventChannel.EventSink>()
     private var sdkInitTimeout: Runnable? = null
+    private val tetheredSends = GarminTetheredSendWorker(
+        worker = Executors.newSingleThreadExecutor { task -> Thread(task, "WristLinkGarminAdbSend") },
+        postToMain = { task -> mainHandler.post(task) },
+        scheduleTimeout = ::scheduleOnMain,
+        clock = android.os.SystemClock::elapsedRealtime,
+        timeoutMillis = SEND_TIMEOUT_MS,
+    )
     private val transportOwner = GarminTransportSessionOwner<GarminEngineBinding>(
         preference = transportModePreference,
         clock = System::currentTimeMillis,
@@ -213,9 +222,9 @@ internal class GarminDeviceBridge(
         clearSdkInitTimeout()
         sdkInitialization = GarminSdkInitializationOwner()
         sdkNeedsRecovery = true
+        tetheredConnection = GarminTetheredConnection()
         deviceQueries.invalidate(GarminTransportSnapshot())
-        registeredDeviceEvents.clear()
-        registeredAppEvents.clear()
+        clearEventRegistrations()
         drainPendingDeviceRequests().forEach { completeSupersededQuery(it.result) }
 
         fun initializeReplacement() {
@@ -260,6 +269,7 @@ internal class GarminDeviceBridge(
         }
 
         if (retiredSession?.mode == GarminConnectionMode.TETHERED) {
+            tetheredSends.cancelUnstarted()
             retireAdbTransport { failure ->
                 if (failure == null) initializeReplacement() else complete(failure)
             }
@@ -277,6 +287,7 @@ internal class GarminDeviceBridge(
             wakeIdleListener = { callback -> wakeIdleAdbListener(adb, callback) },
             schedule = { delay, task -> mainHandler.postDelayed(task, delay) },
             clock = android.os.SystemClock::elapsedRealtime,
+            isWriting = { tetheredSends.hasActiveWrite },
         ).stop(complete)
     }
 
@@ -300,11 +311,13 @@ internal class GarminDeviceBridge(
         if (!engine.attached) return
         val sendingSdk = connectIq
         val sendingSession = sdkSession
+        var sendAdmission: GarminSendAdmission? = null
         val validator = GarminSendTransportValidator(
             supportsTethered = transportModePreference.supportsTethered,
             activeSession = { sdkSession?.takeIf(transportOwner::isCurrent) },
             beginAdmission = { session, token, deviceId, messageId ->
-                transportOwner.beginSend(engine, session, token, deviceId, messageId)
+                sendAdmission = transportOwner.beginSend(engine, session, token, deviceId, messageId)
+                sendAdmission != null
             },
         )
         val coordinator = GarminSendCoordinator<IQDevice, IQApp>(
@@ -320,20 +333,34 @@ internal class GarminDeviceBridge(
                 )
             },
             findApp = { device ->
-                val app = deviceQueries.snapshot.apps[device.deviceIdentifier]
-                if (sendingSession?.mode == GarminConnectionMode.TETHERED) {
-                    app?.takeIf {
-                        sendingSdk != null && isDeviceConnected(sendingSdk, device) &&
-                            registeredAppEvents.containsKey(AppEventKey(device.deviceIdentifier, app.applicationId))
-                    }
-                } else {
-                    app
+                val tethered = sendingSession?.mode == GarminConnectionMode.TETHERED
+                if (tethered) reconcileTetheredConnection(checkNotNull(sendingSdk), sendingSession, device)
+                deviceQueries.snapshot.apps[device.deviceIdentifier]?.takeIf { app ->
+                    !tethered || registeredAppEvents.containsKey(AppEventKey(device.deviceIdentifier, app.applicationId))
                 }
             },
-            scheduleTimeout = { onTimeout ->
-                val timeout = Runnable(onTimeout)
-                mainHandler.postDelayed(timeout, SEND_TIMEOUT_MS)
-                GarminSendTimeout { mainHandler.removeCallbacks(timeout) }
+            scheduleTimeout = { onTimeout -> scheduleOnMain(SEND_TIMEOUT_MS, onTimeout) },
+            sendTethered = { device, app, message, completion ->
+                val sdk = checkNotNull(sendingSdk)
+                val session = checkNotNull(sendingSession)
+                val key = AppEventKey(device.deviceIdentifier, app.applicationId)
+                val registration = registeredAppEvents[key]
+                tetheredSends.submit(
+                    admission = checkNotNull(sendAdmission),
+                    endpointIsCurrent = {
+                        isCurrentSdk(sdk, session) && sdkInitialization.isReady && !sdkNeedsRecovery &&
+                            reconcileTetheredConnection(sdk, session, device) &&
+                            registration != null && registeredAppEvents[key] === registration
+                    },
+                    endpointCanWrite = { registration?.active == true && isDeviceConnected(sdk, device) },
+                    send = { done -> sendTetheredMessage(sdk, device, app, message, done) },
+                    completion = { error ->
+                        completion(
+                            if (error == null && !isCurrentSdk(sdk, session)) GarminTransportError.uncertainSend()
+                            else error,
+                        )
+                    },
+                )
             },
             send = { device, app, message, completion ->
                 sendingSdk!!.sendMessage(
@@ -376,6 +403,38 @@ internal class GarminDeviceBridge(
             } else {
                 result.error(error.code, error.message, null)
             }
+        }
+    }
+
+    private fun sendTetheredMessage(
+        sdk: ConnectIQ,
+        device: IQDevice,
+        app: IQApp,
+        message: Map<*, *>,
+        completion: (GarminTransportError?) -> Unit,
+    ) {
+        try {
+            sdk.sendMessage(device, app, message) { _, _, status ->
+                val error = when (status) {
+                    // SDK 2.4.0 reports the same failure for an unavailable
+                    // stream and an IOException during write or flush.
+                    ConnectIQ.IQMessageStatus.FAILURE_UNKNOWN,
+                    ConnectIQ.IQMessageStatus.FAILURE_DURING_TRANSFER,
+                    -> GarminTransportError.uncertainSend()
+                    else -> GarminTransportMapping.errorFor(status)
+                }
+                completion(error)
+            }
+        } catch (error: Throwable) {
+            Log.w(TAG, "Garmin simulator write failed.", error)
+            completion(
+                when (error) {
+                    is InvalidStateException,
+                    is ServiceUnavailableException,
+                    -> GarminTransportError("sdkUnavailable", "Garmin simulator transport is unavailable.")
+                    else -> GarminTransportError.uncertainSend()
+                },
+            )
         }
     }
 
@@ -551,8 +610,7 @@ internal class GarminDeviceBridge(
                             clearSdkInitTimeout()
                             deviceQueries.invalidate(GarminTransportSnapshot())
                             sdkNeedsRecovery = true
-                            registeredDeviceEvents.clear()
-                            registeredAppEvents.clear()
+                            clearEventRegistrations()
                             transportOwner.recordSdkOutcome(
                                 session,
                                 GarminTransportError("sdkUnavailable", "Garmin Connect IQ SDK shut down."),
@@ -607,6 +665,11 @@ internal class GarminDeviceBridge(
         if (!isCurrentSdk(connectIq, session)) {
             completeSupersededQuery(result)
             return
+        }
+        if (session.mode == GarminConnectionMode.TETHERED) {
+            deviceQueries.snapshot.devices.values.singleOrNull()?.let { device ->
+                reconcileTetheredConnection(connectIq, session, device)
+            }
         }
         val queryGeneration = deviceQueries.begin()
         try {
@@ -726,7 +789,9 @@ internal class GarminDeviceBridge(
         mainHandler.postDelayed(timeout, COMPANION_STATUS_TIMEOUT_MS)
 
         devices.forEach { device ->
-            if (session.mode == GarminConnectionMode.TETHERED && !isDeviceConnected(connectIq, device)) {
+            if (session.mode == GarminConnectionMode.TETHERED &&
+                !reconcileTetheredConnection(connectIq, session, device)
+            ) {
                 recordState(device, GarminBridgeMapping.UNKNOWN_COMPANION_STATE)
                 return@forEach
             }
@@ -752,7 +817,9 @@ internal class GarminDeviceBridge(
                                         app.applicationId,
                                         app.status?.name,
                                         connected = session.mode == GarminConnectionMode.WIRELESS ||
-                                            isCurrentSdk(connectIq, session) && isDeviceConnected(connectIq, device),
+                                            isCurrentSdk(connectIq, session) &&
+                                            deviceQueries.isCurrent(queryGeneration) &&
+                                            reconcileTetheredConnection(connectIq, session, device),
                                     )
                                 ) {
                                     apps[device.deviceIdentifier] = app
@@ -808,7 +875,7 @@ internal class GarminDeviceBridge(
         val currentApps = if (session.mode == GarminConnectionMode.TETHERED) {
             apps.filterKeys { id ->
                 devices.firstOrNull { it.deviceIdentifier == id }?.let {
-                    isDeviceConnected(connectIq, it)
+                    reconcileTetheredConnection(connectIq, session, it)
                 } == true
             }
         } else apps
@@ -853,10 +920,13 @@ internal class GarminDeviceBridge(
         companionInstallState: String,
         statusOverride: String? = null,
     ): Map<String, Any?> {
-        val status = statusOverride ?: try {
-            connectIq.getDeviceStatus(device).toString()
-        } catch (_: Throwable) {
-            device.status?.toString()
+        val status = statusOverride ?: when (session.mode) {
+            GarminConnectionMode.TETHERED -> if (tetheredConnection.connected) "CONNECTED" else "NOT_CONNECTED"
+            GarminConnectionMode.WIRELESS -> try {
+                connectIq.getDeviceStatus(device).toString()
+            } catch (_: Throwable) {
+                device.status?.toString()
+            }
         }
         val family = try {
             connectIq.getDevicePartNumber(device)
@@ -908,6 +978,7 @@ internal class GarminDeviceBridge(
         val removedAppKeys = registeredAppEvents.keys - desiredApps
         removedAppKeys.forEach { key ->
             val registration = registeredAppEvents.remove(key) ?: return@forEach
+            registration.active = false
             unregisterAppEvents(connectIq, registration)
         }
         val removedDeviceIds = registeredDeviceEvents.keys - snapshot.devices.keys
@@ -933,6 +1004,12 @@ internal class GarminDeviceBridge(
         }
     }
 
+    private fun clearEventRegistrations() {
+        registeredDeviceEvents.clear()
+        registeredAppEvents.values.forEach { it.active = false }
+        registeredAppEvents.clear()
+    }
+
     private fun unregisterAppEvents(connectIq: ConnectIQ, registration: RegisteredAppEvent) {
         try {
             connectIq.unregisterForApplicationEvents(registration.device, registration.eventApp)
@@ -956,9 +1033,9 @@ internal class GarminDeviceBridge(
                         device: IQDevice,
                         status: IQDevice.IQDeviceStatus,
                     ) {
-                        mainHandler.post {
+                        val deliverStatus = statusUpdate@{
                             if (!isCurrentSdk(connectIq, session) || transportOwner.state.isTransitioning) {
-                                return@post
+                                return@statusUpdate
                             }
                             if (!garminDeviceCallbackIsCurrent(
                                     registrationGeneration = registeredDeviceEvents[registeredDeviceId]?.generation,
@@ -967,15 +1044,20 @@ internal class GarminDeviceBridge(
                                     callbackDeviceId = device.deviceIdentifier,
                                 )
                             ) {
-                                return@post
+                                return@statusUpdate
                             }
                             val currentDevice = deviceQueries.snapshot.devices[registeredDeviceId]
-                                ?: return@post
+                                ?: return@statusUpdate
                             if (session.mode == GarminConnectionMode.TETHERED) {
                                 reconcileTetheredDeviceStatus(connectIq, session, currentDevice, status)
                             } else {
                                 emitDeviceUpdate(connectIq, session, currentDevice, status.toString())
                             }
+                        }
+                        if (session.mode == GarminConnectionMode.TETHERED && Looper.myLooper() == mainHandler.looper) {
+                            deliverStatus()
+                        } else {
+                            mainHandler.post(deliverStatus)
                         }
                     }
                 },
@@ -1050,9 +1132,12 @@ internal class GarminDeviceBridge(
         device: IQDevice,
         status: IQDevice.IQDeviceStatus,
     ) {
-        if (status == IQDevice.IQDeviceStatus.CONNECTED) {
-            if (!isDeviceConnected(connectIq, device)) return
-            emitDeviceUpdate(connectIq, session, device, status.toString())
+        val wasConnected = tetheredConnection.connected
+        val connected = reconcileTetheredConnection(
+            connectIq, session, device,
+            callbackConnected = status == IQDevice.IQDeviceStatus.CONNECTED,
+        )
+        if (connected && (!wasConnected || deviceQueries.snapshot.apps[device.deviceIdentifier] == null)) {
             // A new ADB connection makes getApplicationInfo usable again.
             // Keep the device listener registered while refreshing the app
             // endpoint and acknowledgement registration together.
@@ -1072,8 +1157,19 @@ internal class GarminDeviceBridge(
                     override fun notImplemented() = Unit
                 },
             )
-        } else {
-            val snapshot = deviceQueries.snapshot
+        }
+    }
+
+    private fun reconcileTetheredConnection(
+        connectIq: ConnectIQ,
+        session: GarminTransportSession,
+        device: IQDevice,
+        callbackConnected: Boolean? = null,
+    ): Boolean {
+        val wasConnected = tetheredConnection.connected
+        val connected = tetheredConnection.observe(isDeviceConnected(connectIq, device), callbackConnected)
+        val snapshot = deviceQueries.snapshot
+        if (!connected && (wasConnected || device.deviceIdentifier in snapshot.apps)) {
             val updated = snapshot.copy(
                 apps = snapshot.apps - device.deviceIdentifier,
                 companionStates = snapshot.companionStates +
@@ -1081,8 +1177,9 @@ internal class GarminDeviceBridge(
             )
             deviceQueries.invalidate(updated)
             reconcileEventRegistrations(connectIq, session, updated)
-            emitDeviceUpdate(connectIq, session, device, status.toString())
+            emitDeviceUpdate(connectIq, session, device, "NOT_CONNECTED")
         }
+        return connected
     }
 
     private fun emitDeviceUpdate(
@@ -1138,11 +1235,14 @@ internal class GarminDeviceBridge(
         val generation: Long,
     )
 
-    private data class RegisteredAppEvent(
+    private class RegisteredAppEvent(
         val device: IQDevice,
         val eventApp: IQApp,
         val generation: Long,
-    )
+    ) {
+        @Volatile
+        var active = true
+    }
 
     private data class PendingDeviceRequest(
         val result: MethodChannel.Result,
