@@ -97,6 +97,50 @@ void main() {
     await verify.close();
   });
 
+  test(
+    'restores simulator records and quarantines malformed target ids',
+    () async {
+      final now = DateTime.utc(2026, 8, 20);
+      final simulator = _pending(
+        '01HX7Y8Z9ABCDEFGHJKMNPQS6X',
+        now,
+      ).copyWith(deviceId: const GarminDeviceId('tethered:12345'));
+      final physical = _pending(
+        '01HX7Y8Z9ABCDEFGHJKMNPQS7X',
+        now,
+      ).copyWith(deviceId: const GarminDeviceId('physical:12345'));
+      final bad = _pending('01HX7Y8Z9ABCDEFGHJKMNPQS8X', now);
+      await repository.enqueue(simulator);
+      await repository.enqueue(physical);
+      await repository.enqueue(bad);
+      await repository.close();
+      final database = await databaseFactoryFfi.openDatabase(databasePath);
+      await database.update(
+        'send_queue',
+        {'device_id': 'tethered:012345'},
+        where: 'message_id = ?',
+        whereArgs: [bad.id],
+      );
+      await database.close();
+      repository = SqliteSendQueueRepository(
+        path: databasePath,
+        databaseFactory: databaseFactoryFfi,
+      );
+      await repository.initialize();
+      final records = {
+        for (final record in await repository.readAll()) record.id: record,
+      };
+      expect(records.keys, unorderedEquals([simulator.id, physical.id]));
+      expect(records[simulator.id]!.toJson(), simulator.toJson());
+      expect(records[physical.id]!.toJson(), physical.toJson());
+      expect(repository.diagnostics.single.recordId, bad.id);
+      expect(await repository.claimPending(bad.id, now), isNull);
+      final claimed = await repository.claimPending(simulator.id, now);
+      expect(claimed?.deviceId, simulator.deviceId);
+      expect(await repository.findById(physical.id), isNotNull);
+    },
+  );
+
   test('unique ids and guarded transitions are enforced', () async {
     final record = _pending(
       '01HX7Y8Z9ABCDEFGHJKMNPQS6X',
@@ -144,6 +188,58 @@ void main() {
       SendQueueStatus.sending,
     );
   });
+
+  test(
+    'admission deadline is claimed atomically and recovery cannot overwrite an extended deadline',
+    () async {
+      final now = DateTime.utc(2026, 8, 20, 10);
+      final record = _pending('01HX7Y8Z9ABCDEFGHJKMNPQS6X', now);
+      await repository.enqueue(record);
+      final recoveryDeadline = now.add(const Duration(seconds: 30));
+      final claims = await Future.wait([
+        repository.claimPending(
+          record.id,
+          now,
+          acknowledgementDeadline: recoveryDeadline,
+        ),
+        repository.claimPending(
+          record.id,
+          now,
+          acknowledgementDeadline: recoveryDeadline,
+        ),
+      ]);
+      final claim = claims.whereType<SendQueueRecord>().single;
+      expect(claim.acknowledgementDeadline, recoveryDeadline);
+      final extended = recoveryDeadline.add(const Duration(seconds: 10));
+      final accepted = claim.applyTransportSuccess(
+        now.add(const Duration(seconds: 10)),
+        acknowledgementDeadline: extended,
+      );
+      await repository.saveTransition(
+        accepted,
+        expectedStatuses: const {SendQueueStatus.sending},
+        expectedRecord: claim,
+      );
+      await expectLater(
+        repository.saveTransition(
+          claim.copyWith(status: SendQueueStatus.failed),
+          expectedStatuses: const {SendQueueStatus.sending},
+          expectedRecord: claim,
+        ),
+        throwsA(
+          isA<QueueStorageException>().having(
+            (error) => error.code,
+            'code',
+            QueueStorageErrorCode.invalidTransition,
+          ),
+        ),
+      );
+      expect(
+        (await repository.findById(record.id))!.acknowledgementDeadline,
+        extended,
+      );
+    },
+  );
 
   test(
     'message-specific claims honor and can bypass retry scheduling',
@@ -417,6 +513,6 @@ SendQueueRecord _pending(String id, DateTime now) {
       ),
     ),
     createdAt: now,
-    deviceId: const GarminDeviceId('watch-1'),
+    deviceId: const GarminDeviceId('physical:731942318'),
   );
 }

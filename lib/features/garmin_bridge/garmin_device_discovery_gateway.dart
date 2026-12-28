@@ -2,9 +2,12 @@ import 'package:flutter/services.dart';
 
 import '../devices/domain/device_directory.dart';
 import '../devices/domain/garmin_device.dart';
+import '../devices/domain/garmin_device_id_codec.dart';
+import '../devices/domain/garmin_transport.dart';
 import '../devices/domain/physical_device_id_codec.dart';
 
 const _physicalDeviceIdCodec = PhysicalDeviceIdCodec();
+const _deviceIdCodec = GarminDeviceIdCodec();
 
 abstract interface class GarminDeviceDiscoveryGateway {
   Future<List<GarminDevice>> discoverDevices();
@@ -182,11 +185,29 @@ GarminDevice mapNativeDevice(Map<Object?, Object?> payload) {
     );
   }
 
+  final mode = _mapTransportMode(payload['transportMode']);
+  final sessionGeneration = payload['sessionGeneration'];
+  final endpointReady = payload['transportEndpointReady'];
+  if ((sessionGeneration != null &&
+          (sessionGeneration is! int || sessionGeneration < 0)) ||
+      (mode == GarminConnectionMode.tethered && sessionGeneration == null) ||
+      (endpointReady != null && endpointReady is! bool)) {
+    throw const GarminDiscoveryError(
+      GarminDiscoveryErrorCode.invalidPayload,
+      'Invalid Garmin device transport session or endpoint.',
+    );
+  }
+
   return GarminDevice(
-    id: _mapNativeDeviceId(id),
+    id: _mapNativeDeviceId(id, mode),
     name: name,
     reachability: _reachability(payload['reachability']),
-    companionInstallState: _companion(payload['companionInstallState']),
+    companionInstallState: mode == GarminConnectionMode.tethered
+        ? CompanionInstallState.unknown
+        : _companion(payload['companionInstallState']),
+    transportMode: mode,
+    sessionGeneration: sessionGeneration as int?,
+    transportEndpointReady: endpointReady == true,
     metadata: GarminDeviceMetadata(
       modelName: _string(payload['modelName']),
       family: _string(payload['family']),
@@ -201,10 +222,21 @@ GarminDevice mapNativeDevice(Map<Object?, Object?> payload) {
   );
 }
 
-GarminDeviceId _mapNativeDeviceId(String id) {
+GarminConnectionMode _mapTransportMode(Object? transportMode) {
+  return switch (transportMode) {
+    null || 'wireless' => GarminConnectionMode.wireless,
+    'tethered' => GarminConnectionMode.tethered,
+    _ => throw const GarminDiscoveryError(
+      GarminDiscoveryErrorCode.invalidPayload,
+      'Invalid Garmin device transport mode.',
+    ),
+  };
+}
+
+GarminDeviceId _mapNativeDeviceId(String id, GarminConnectionMode mode) {
   try {
-    return _physicalDeviceIdCodec.fromRaw(id);
-  } on PhysicalDeviceIdCodecException catch (error) {
+    return _deviceIdCodec.fromRaw(id, mode: mode);
+  } on GarminDeviceIdCodecException catch (error) {
     throw GarminDiscoveryError(
       GarminDiscoveryErrorCode.invalidPayload,
       'Invalid Garmin device id: ${error.message}',
@@ -220,6 +252,7 @@ GarminDiscoveryError mapPlatformException(PlatformException error) {
     'noAuthorizedDevices' => GarminDiscoveryErrorCode.noAuthorizedDevices,
     'timeout' => GarminDiscoveryErrorCode.timeout,
     'unsupportedPlatform' => GarminDiscoveryErrorCode.unsupportedPlatform,
+    'querySuperseded' => GarminDiscoveryErrorCode.querySuperseded,
     _ => GarminDiscoveryErrorCode.nativeFailure,
   };
   return GarminDiscoveryError(

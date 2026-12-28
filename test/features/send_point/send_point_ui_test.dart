@@ -8,9 +8,11 @@ import 'package:wristlink_flutter/app/wristlink_app_composition.dart';
 import 'package:wristlink_flutter/features/devices/data/in_memory_device_settings_store.dart';
 import 'package:wristlink_flutter/features/devices/data/local_device_directory.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/devices/test_fixtures/device_fixtures.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_acknowledgement_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_send_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import 'package:wristlink_flutter/features/payloads/message_contract.dart';
 import 'package:wristlink_flutter/features/send_point/application/point_envelope_factory.dart';
 import 'package:wristlink_flutter/features/send_point/data/point_draft_parser.dart';
@@ -27,6 +29,7 @@ import 'package:wristlink_flutter/features/send_queue/domain/send_queue_record.d
 import 'package:wristlink_flutter/features/send_queue/presentation/queue_screen.dart';
 import 'package:wristlink_flutter/features/send_queue/presentation/send_queue_controller.dart';
 
+import '../../support/device_directory_fakes.dart';
 import '../../support/send_point_ui_fakes.dart';
 
 void main() {
@@ -245,6 +248,103 @@ void main() {
     directory.dispose();
   });
 
+  for (final connected in [true, false]) {
+    testWidgets(
+      'point confirmation targets the ${connected ? 'connected' : 'offline'} simulator',
+      (tester) async {
+        const session = (mode: GarminConnectionMode.tethered, generation: 1);
+        final simulator = GarminDevice(
+          id: const GarminDeviceId('tethered:12345'),
+          name: 'Simulator',
+          reachability: connected
+              ? DeviceReachability.reachable
+              : DeviceReachability.offline,
+          companionInstallState: CompanionInstallState.unknown,
+          transportMode: session.mode,
+          sessionGeneration: session.generation,
+          transportEndpointReady: connected,
+        );
+        final modeGateway = FakeTransportModeGateway(
+          const GarminTransportState(session: session, isTransitioning: false),
+        );
+        final directory = LocalDeviceDirectory(
+          store: InMemoryDeviceSettingsStore(),
+          discoveryGateway: FixedDeviceDiscoveryGateway([simulator]),
+          transportModeGateway: modeGateway,
+        );
+        addTearDown(() async {
+          directory.dispose();
+          await modeGateway.close();
+        });
+        await directory.load();
+        await directory.hydrateTransport();
+        final actions = FakePointQueueActions();
+
+        await _pumpRoute<SendQueueRecord>(
+          tester,
+          PointConfirmationScreen(
+            draft: _draft,
+            deviceDirectory: directory,
+            envelopeFactory: PointEnvelopeFactory(idFactory: (_) => _messageId),
+            queueActions: actions,
+            onOpenDevices: () {},
+          ),
+        );
+        expect(
+          find.text(
+            connected
+                ? 'Simulator app endpoint ready'
+                : 'Simulator app endpoint unavailable',
+          ),
+          findsOneWidget,
+        );
+        final submit = find.byKey(const Key('point-submit-button'));
+        if (connected) {
+          modeGateway.emit(
+            const GarminTransportState(session: session, isTransitioning: true),
+          );
+          await tester.pump();
+          await tester.ensureVisible(submit);
+          await tester.pump();
+          expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+          expect(find.text('Switching Garmin connection…'), findsOneWidget);
+          expect(actions.submissions, isEmpty);
+
+          modeGateway.emit(
+            const GarminTransportState(
+              session: session,
+              isTransitioning: false,
+            ),
+          );
+          await tester.pumpAndSettle();
+        } else {
+          expect(
+            find.textContaining('run the WristLink Connect IQ app'),
+            findsOneWidget,
+          );
+        }
+        await tester.scrollUntilVisible(
+          submit,
+          120,
+          scrollable: find
+              .descendant(
+                of: find.byType(ListView).last,
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.pump();
+        expect(
+          find.text(connected ? 'Send to simulator' : 'Queue point'),
+          findsOneWidget,
+        );
+        await tester.tap(submit);
+        await tester.pumpAndSettle();
+        expect(actions.submissions.single.deviceId, simulator.id);
+      },
+    );
+  }
+
   testWidgets(
     'parse recovery copies text, validates, and returns manual coordinates',
     (tester) async {
@@ -387,6 +487,48 @@ void main() {
     await tester.pump();
     expect(find.text('Point sent'), findsOneWidget);
     directory.dispose();
+  });
+
+  testWidgets('queue and point status identify an inactive simulator target', (
+    tester,
+  ) async {
+    final controller = SendQueueController(MemorySendQueueRepository());
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    final pending = _record(
+      status: SendQueueStatus.pending,
+    ).copyWith(deviceId: const GarminDeviceId('tethered:12345'));
+    await controller.enqueue(pending);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: QueueScreen(controller: controller, onRecordTap: (_) {}),
+      ),
+    );
+    expect(
+      find.text(
+        'Point · Connect IQ Simulator · retry when simulator reconnects',
+      ),
+      findsOneWidget,
+    );
+
+    final wireless = await _directory(
+      defaultDevice: fixtureReadyDevice,
+      devices: const [fixtureReadyDevice],
+    );
+    addTearDown(wireless.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PointStatusScreen(
+          messageId: pending.id,
+          queueController: controller,
+          queueActions: FakePointQueueActions(),
+          deviceDirectory: wireless,
+          onOpenDevices: () {},
+        ),
+      ),
+    );
+    expect(find.text('Connect IQ Simulator is not reachable.'), findsOneWidget);
   });
 
   testWidgets(
@@ -673,6 +815,7 @@ class _FakeGarminSendGateway implements GarminSendGateway {
   Future<GarminSendResult> sendMessage({
     required GarminDeviceId deviceId,
     required MessageEnvelope message,
+    GarminTransportAdmission? admission,
   }) async {
     messages.add(message);
     return const GarminSendResult(
@@ -691,8 +834,10 @@ Future<LocalDeviceDirectory> _directory({
       defaultDeviceId: defaultDevice?.id,
       authorizedDevices: devices,
     ),
+    discoveryGateway: FixedDeviceDiscoveryGateway(devices),
   );
   await directory.load();
+  await directory.hydrateTransport();
   return directory;
 }
 

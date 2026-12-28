@@ -5,6 +5,7 @@ import '../features/devices/data/local_device_directory.dart';
 import '../features/garmin_bridge/garmin_acknowledgement_gateway.dart';
 import '../features/garmin_bridge/garmin_device_discovery_gateway.dart';
 import '../features/garmin_bridge/garmin_send_gateway.dart';
+import '../features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import '../features/send_point/application/point_envelope_factory.dart';
 import '../features/send_point/application/point_flow_coordinator.dart';
 import '../features/send_point/application/point_queue_actions.dart';
@@ -23,6 +24,7 @@ import 'platform/background_send_scheduler_provider.dart';
 import 'platform/device_settings_store_provider.dart';
 import 'platform/garmin_delivery_gateway_provider.dart';
 import 'platform/garmin_device_discovery_gateway_provider.dart';
+import 'platform/garmin_transport_mode_gateway_provider.dart';
 import 'platform/send_queue_repository_provider.dart';
 import 'platform/shared_content_gateway_provider.dart';
 
@@ -32,6 +34,7 @@ class WristLinkAppDependencies {
   const WristLinkAppDependencies({
     this.deviceSettingsStore,
     this.discoveryGateway,
+    this.transportModeGateway,
     this.sharedContentGateway,
     this.sharedPointParser,
     this.sendQueueRepositoryFactory,
@@ -45,6 +48,7 @@ class WristLinkAppDependencies {
 
   final DeviceSettingsStore? deviceSettingsStore;
   final GarminDeviceDiscoveryGateway? discoveryGateway;
+  final GarminTransportModeGateway? transportModeGateway;
   final SharedContentGateway? sharedContentGateway;
   final SharedPointParser? sharedPointParser;
   final SendQueueRepositoryFactory? sendQueueRepositoryFactory;
@@ -68,6 +72,7 @@ class WristLinkAppComposition {
   final WristLinkAppDependencies dependencies;
 
   late final LocalDeviceDirectory deviceDirectory;
+  late final GarminTransportModeGateway transportModeGateway;
   late final SendQueueController queueController;
   late final SendQueueDeliveryService deliveryService;
   late final PointQueueActions queueActions;
@@ -83,10 +88,13 @@ class WristLinkAppComposition {
 
   Future<void> initialize() async {
     if (_initialized || _disposed) return;
+    transportModeGateway =
+        dependencies.transportModeGateway ?? createGarminTransportModeGateway();
     deviceDirectory = LocalDeviceDirectory(
       store: dependencies.deviceSettingsStore ?? createDeviceSettingsStore(),
       discoveryGateway:
           dependencies.discoveryGateway ?? createGarminDeviceDiscoveryGateway(),
+      transportModeGateway: transportModeGateway,
     );
     await deviceDirectory.load();
     await deviceDirectory.hydrateTransport();
@@ -102,6 +110,7 @@ class WristLinkAppComposition {
       acknowledgementGateway:
           dependencies.acknowledgementGateway ??
           createGarminAcknowledgementGateway(),
+      transportModeGateway: transportModeGateway,
     );
     deliveryService = SendQueueDeliveryService(
       repository: repository,

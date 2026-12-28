@@ -1,7 +1,9 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_send_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import 'package:wristlink_flutter/features/payloads/message_contract.dart';
 
 void main() {
@@ -26,7 +28,11 @@ void main() {
           return null;
         });
 
-    final gateway = MethodChannelGarminSendGateway(channel: channel);
+    final gateway = MethodChannelGarminSendGateway(
+      channel: channel,
+      platform: TargetPlatform.android,
+      flavor: 'prod',
+    );
     final result = await gateway.sendMessage(
       deviceId: const GarminDeviceId('physical:123'),
       message: message,
@@ -38,6 +44,7 @@ void main() {
     expect(calls.single.arguments, <String, Object?>{
       'deviceId': '123',
       'message': message.toJson(),
+      'transportMode': 'wireless',
     });
   });
 
@@ -49,13 +56,21 @@ void main() {
           return null;
         });
 
-    final gateway = MethodChannelGarminSendGateway(channel: channel);
+    final gateway = MethodChannelGarminSendGateway(
+      channel: channel,
+      platform: TargetPlatform.android,
+      flavor: 'prod',
+    );
     for (final deviceId in <String>[
       '',
       'physical:',
       'physical:watch 123',
       'physical:physical:123',
       'emulator:123',
+      'physical:nonNumeric',
+      'physical:0123',
+      'tethered:012345',
+      'tethered:physical:12345',
     ]) {
       await expectLater(
         gateway.sendMessage(
@@ -76,6 +91,207 @@ void main() {
     expect(invocationCount, 0);
   });
 
+  test(
+    'DEV sends wireless and tethered collisions with their own admission',
+    () async {
+      final calls = <MethodCall>[];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            calls.add(call);
+            return null;
+          });
+      final gateway = MethodChannelGarminSendGateway(
+        channel: channel,
+        platform: TargetPlatform.android,
+        flavor: 'dev',
+      );
+      final message = _message(
+        MessageKind.note,
+        const NotePayload(body: 'Hello'),
+      );
+      for (final (mode, id, generation) in [
+        (
+          GarminConnectionMode.wireless,
+          const GarminDeviceId('physical:12345'),
+          3,
+        ),
+        (
+          GarminConnectionMode.tethered,
+          const GarminDeviceId('tethered:12345'),
+          4,
+        ),
+      ]) {
+        await gateway.sendMessage(
+          deviceId: id,
+          message: message,
+          admission: (
+            session: (mode: mode, generation: generation),
+            deviceId: id,
+            messageId: message.id,
+            token: 'lease-$generation',
+          ),
+        );
+        expect(calls.last.arguments, {
+          'deviceId': '12345',
+          'message': message.toJson(),
+          'transportMode': mode.name,
+          'sessionGeneration': generation,
+          'admissionToken': 'lease-$generation',
+          'messageId': message.id,
+        });
+      }
+      expect(calls, hasLength(2));
+    },
+  );
+
+  test('DEV rejects absent or mismatched admission before sending', () async {
+    var calls = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (_) async {
+          calls++;
+          return null;
+        });
+    final gateway = MethodChannelGarminSendGateway(
+      channel: channel,
+      platform: TargetPlatform.android,
+      flavor: 'dev',
+    );
+    final message = _message(
+      MessageKind.note,
+      const NotePayload(body: 'Hello'),
+    );
+    const simulator = GarminDeviceId('tethered:12345');
+    final validSession = (mode: GarminConnectionMode.tethered, generation: 1);
+    for (final admission in <GarminTransportAdmission?>[
+      null,
+      (
+        session: validSession,
+        deviceId: const GarminDeviceId('physical:12345'),
+        messageId: message.id,
+        token: 'lease-1',
+      ),
+      (
+        session: (mode: GarminConnectionMode.wireless, generation: 1),
+        deviceId: simulator,
+        messageId: message.id,
+        token: 'lease-1',
+      ),
+      (
+        session: (mode: GarminConnectionMode.tethered, generation: -1),
+        deviceId: simulator,
+        messageId: message.id,
+        token: 'lease-1',
+      ),
+      (
+        session: validSession,
+        deviceId: simulator,
+        messageId: '01HX7Y8Z9ABCDEFGHJKMNPQS7X',
+        token: 'lease-1',
+      ),
+      (
+        session: validSession,
+        deviceId: simulator,
+        messageId: message.id,
+        token: ' ',
+      ),
+    ]) {
+      await expectLater(
+        gateway.sendMessage(
+          deviceId: simulator,
+          message: message,
+          admission: admission,
+        ),
+        throwsA(_sendError(GarminSendErrorCode.sdkUnavailable)),
+      );
+    }
+    await expectLater(
+      gateway.sendMessage(
+        deviceId: const GarminDeviceId('physical:12345'),
+        message: message,
+      ),
+      throwsA(_sendError(GarminSendErrorCode.sdkUnavailable)),
+    );
+    expect(calls, 0);
+  });
+
+  test('tethered sends are gated to Android DEV', () async {
+    var calls = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (_) async {
+          calls++;
+          return null;
+        });
+    final message = _message(
+      MessageKind.note,
+      const NotePayload(body: 'Hello'),
+    );
+    const id = GarminDeviceId('tethered:12345');
+    final admission = (
+      session: (mode: GarminConnectionMode.tethered, generation: 1),
+      deviceId: id,
+      messageId: message.id,
+      token: 'lease-1',
+    );
+    for (final (platform, flavor, isWeb) in [
+      (TargetPlatform.android, 'prod', false),
+      (TargetPlatform.android, null, false),
+      (TargetPlatform.iOS, 'dev', false),
+      (TargetPlatform.macOS, 'dev', false),
+      (TargetPlatform.android, 'dev', true),
+    ]) {
+      final gateway = MethodChannelGarminSendGateway(
+        channel: channel,
+        platform: platform,
+        flavor: flavor,
+        isWeb: isWeb,
+      );
+      await expectLater(
+        gateway.sendMessage(
+          deviceId: id,
+          message: message,
+          admission: admission,
+        ),
+        throwsA(_sendError(GarminSendErrorCode.unsupportedPlatform)),
+      );
+    }
+    expect(calls, 0);
+  });
+
+  test('iOS preserves the UUID and original channel shape', () async {
+    final calls = <MethodCall>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          return null;
+        });
+    final gateway = MethodChannelGarminSendGateway(
+      channel: channel,
+      platform: TargetPlatform.iOS,
+      flavor: 'dev',
+    );
+    final message = _message(
+      MessageKind.note,
+      const NotePayload(body: 'Hello'),
+    );
+    const uuid = '7E57D004-2B97-4B2D-9A13-7C8E491F6A20';
+    await gateway.sendMessage(
+      deviceId: const GarminDeviceId('physical:$uuid'),
+      message: message,
+    );
+    expect(calls.single.arguments, {
+      'deviceId': uuid,
+      'message': message.toJson(),
+    });
+    await expectLater(
+      gateway.sendMessage(
+        deviceId: const GarminDeviceId('physical:12345'),
+        message: message,
+      ),
+      throwsA(_sendError(GarminSendErrorCode.invalidDeviceId)),
+    );
+    expect(calls, hasLength(1));
+  });
+
   test('rejects oversized messages before native transport', () async {
     var invoked = false;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -84,7 +300,11 @@ void main() {
           return null;
         });
 
-    final gateway = MethodChannelGarminSendGateway(channel: channel);
+    final gateway = MethodChannelGarminSendGateway(
+      channel: channel,
+      platform: TargetPlatform.android,
+      flavor: 'prod',
+    );
     await expectLater(
       gateway.sendMessage(
         deviceId: const GarminDeviceId('physical:123'),
@@ -112,7 +332,11 @@ void main() {
           return null;
         });
 
-    final gateway = MethodChannelGarminSendGateway(channel: channel);
+    final gateway = MethodChannelGarminSendGateway(
+      channel: channel,
+      platform: TargetPlatform.android,
+      flavor: 'prod',
+    );
     await expectLater(
       gateway.sendMessage(
         deviceId: const GarminDeviceId('physical:123'),
@@ -155,6 +379,7 @@ void main() {
       'deviceUnavailable': GarminSendErrorCode.deviceUnavailable,
       'appNotInstalled': GarminSendErrorCode.appNotInstalled,
       'transportTimeout': GarminSendErrorCode.transportTimeout,
+      'invalidDeviceId': GarminSendErrorCode.invalidDeviceId,
       'unsupportedPlatform': GarminSendErrorCode.unsupportedPlatform,
       'nativeFailure': GarminSendErrorCode.nativeFailure,
       'unexpectedNativeCode': GarminSendErrorCode.nativeFailure,
@@ -204,7 +429,11 @@ void main() {
             );
           });
 
-      final gateway = MethodChannelGarminSendGateway(channel: channel);
+      final gateway = MethodChannelGarminSendGateway(
+        channel: channel,
+        platform: TargetPlatform.android,
+        flavor: 'prod',
+      );
       await expectLater(
         gateway.sendMessage(
           deviceId: const GarminDeviceId('physical:123'),
@@ -260,3 +489,6 @@ MessageEnvelope _message(MessageKind kind, ContractPayload payload) {
     payload: payload,
   );
 }
+
+Matcher _sendError(GarminSendErrorCode code) =>
+    isA<GarminSendError>().having((error) => error.code, 'code', code);

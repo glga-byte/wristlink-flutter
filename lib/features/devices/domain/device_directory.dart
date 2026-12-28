@@ -1,8 +1,13 @@
 import 'package:flutter/foundation.dart';
 
 import 'garmin_device.dart';
+import 'garmin_transport.dart';
 
-enum DeviceDirectoryEmptyReason { noAuthorizedDevices, unsupportedPlatform }
+enum DeviceDirectoryEmptyReason {
+  noAuthorizedDevices,
+  unsupportedPlatform,
+  simulatorUnavailable,
+}
 
 enum SendTargetUnavailableReason {
   noDevices,
@@ -55,6 +60,7 @@ enum GarminDiscoveryErrorCode {
   unsupportedPlatform,
   nativeFailure,
   invalidPayload,
+  querySuperseded,
 }
 
 class GarminDiscoveryError implements Exception {
@@ -85,5 +91,9 @@ abstract interface class DeviceDirectory {
 
 abstract interface class DeviceDirectoryController
     implements DeviceDirectory, Listenable {
+  GarminConnectionMode get transportMode;
+
+  bool get isTransportTransitioning;
+
   Future<DeviceRefreshResult> hydrateTransport();
 }

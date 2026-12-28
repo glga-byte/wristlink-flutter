@@ -26,7 +26,8 @@ final class PhysicalDeviceIdCodec {
   }
 
   void _validateRaw(String rawDeviceId) {
-    if (rawDeviceId.isEmpty || !_rawIdPattern.hasMatch(rawDeviceId)) {
+    if (rawDeviceId.isEmpty ||
+        _rawIdPattern.stringMatch(rawDeviceId) != rawDeviceId) {
       throw const PhysicalDeviceIdCodecException(
         'Garmin physical device id contains an invalid raw native id.',
       );

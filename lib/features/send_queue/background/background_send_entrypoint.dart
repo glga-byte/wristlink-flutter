@@ -4,11 +4,16 @@ import 'dart:io';
 import 'package:workmanager/workmanager.dart';
 
 import '../../../app/platform/device_settings_store_provider.dart';
+import '../../../app/platform/garmin_delivery_gateway_provider.dart';
 import '../../../app/platform/garmin_device_discovery_gateway_provider.dart';
+import '../../../app/platform/garmin_transport_mode_gateway_provider.dart';
 import '../../../app/platform/send_queue_repository_provider.dart';
+import '../../devices/data/device_settings_store.dart';
 import '../../devices/data/local_device_directory.dart';
 import '../../garmin_bridge/garmin_acknowledgement_gateway.dart';
+import '../../garmin_bridge/garmin_device_discovery_gateway.dart';
 import '../../garmin_bridge/garmin_send_gateway.dart';
+import '../../garmin_bridge/garmin_transport_mode_gateway.dart';
 import '../application/send_queue_delivery_coordinator.dart';
 import '../data/send_queue_repository.dart';
 import 'background_send_scheduler.dart';
@@ -84,27 +89,42 @@ Future<bool> executeBackgroundSendTask({
   }
 }
 
-Future<BackgroundSendComposition> createBackgroundSendComposition() async {
-  final repository = await createSendQueueRepository();
+Future<BackgroundSendComposition> createBackgroundSendComposition({
+  SendQueueRepository? queueRepository,
+  DeviceSettingsStore? deviceSettingsStore,
+  GarminDeviceDiscoveryGateway? discoveryGateway,
+  GarminTransportModeGateway? transportModeGateway,
+  GarminSendGateway? sendGateway,
+  GarminAcknowledgementGateway? acknowledgementGateway,
+  BackgroundSendScheduler? backgroundScheduler,
+}) async {
+  final repository = queueRepository ?? await createSendQueueRepository();
+  final modeGateway =
+      transportModeGateway ?? createGarminTransportModeGateway();
   final deviceDirectory = LocalDeviceDirectory(
-    store: createDeviceSettingsStore(),
-    discoveryGateway: createGarminDeviceDiscoveryGateway(),
+    store: deviceSettingsStore ?? createDeviceSettingsStore(),
+    discoveryGateway: discoveryGateway ?? createGarminDeviceDiscoveryGateway(),
+    transportModeGateway: modeGateway,
   );
   try {
     await deviceDirectory.load();
-    final scheduler = WorkmanagerBackgroundSendScheduler(
-      platform: Platform.isAndroid
-          ? BackgroundSendPlatform.android
-          : Platform.isIOS
-          ? BackgroundSendPlatform.ios
-          : BackgroundSendPlatform.unsupported,
-      callbackDispatcher: backgroundSendCallbackDispatcher,
-    );
+    final scheduler =
+        backgroundScheduler ??
+        WorkmanagerBackgroundSendScheduler(
+          platform: Platform.isAndroid
+              ? BackgroundSendPlatform.android
+              : Platform.isIOS
+              ? BackgroundSendPlatform.ios
+              : BackgroundSendPlatform.unsupported,
+          callbackDispatcher: backgroundSendCallbackDispatcher,
+        );
     final coordinator = SendQueueDeliveryCoordinator(
       repository: repository,
       deviceDirectory: deviceDirectory,
-      sendGateway: MethodChannelGarminSendGateway(),
-      acknowledgementGateway: EventChannelGarminAcknowledgementGateway(),
+      sendGateway: sendGateway ?? createGarminSendGateway(),
+      acknowledgementGateway:
+          acknowledgementGateway ?? createGarminAcknowledgementGateway(),
+      transportModeGateway: modeGateway,
     );
     return BackgroundSendComposition(
       repository: repository,

@@ -8,16 +8,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wristlink_flutter/app/wristlink_app_composition.dart';
 import 'package:wristlink_flutter/features/devices/data/in_memory_device_settings_store.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/devices/test_fixtures/device_fixtures.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_acknowledgement_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_device_discovery_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_send_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import 'package:wristlink_flutter/features/payloads/message_contract.dart';
 import 'package:wristlink_flutter/features/send_queue/background/background_send_scheduler.dart';
 import 'package:wristlink_flutter/features/send_queue/data/send_queue_repository.dart';
 import 'package:wristlink_flutter/features/send_queue/domain/send_queue_record.dart';
 
 import '../support/send_point_ui_fakes.dart';
+import '../support/device_directory_fakes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -80,6 +83,72 @@ void main() {
     },
   );
 
+  test(
+    'foreground composition selects persisted tethered mode before hydrating and startup drains',
+    () async {
+      final events = <String>[];
+      final mode = FakeTransportModeGateway(
+        const GarminTransportState(
+          session: (mode: GarminConnectionMode.tethered, generation: 0),
+          isTransitioning: false,
+        ),
+        events: events,
+      );
+      final gateway = _PendingHydrationGateway();
+      final store = InMemoryDeviceSettingsStore(
+        defaultDeviceId: fixtureReadyDevice.id,
+        authorizedDevices: const [fixtureReadyDevice],
+      );
+      final composition = WristLinkAppComposition(
+        navigatorKey: GlobalKey<NavigatorState>(),
+        selectedTab: ValueNotifier<int>(0),
+        dependencies: WristLinkAppDependencies(
+          deviceSettingsStore: store,
+          discoveryGateway: gateway,
+          transportModeGateway: mode,
+          sendQueueRepositoryFactory: () async {
+            events.add('repository');
+            return MemorySendQueueRepository();
+          },
+          sendGateway: const UnsupportedGarminSendGateway(),
+          acknowledgementGateway:
+              const UnsupportedGarminAcknowledgementGateway(),
+          backgroundScheduler: const UnsupportedBackgroundSendScheduler(),
+        ),
+      );
+      final initialization = composition.initialize();
+      await pumpEventQueue();
+      expect(events, everyElement('mode:tethered'));
+      expect(events, isNotEmpty);
+      expect(gateway.hydrationCalls, 1);
+      expect(
+        composition.deviceDirectory.transportMode,
+        GarminConnectionMode.tethered,
+      );
+      expect(composition.deviceDirectory.devices, isEmpty);
+
+      const simulator = GarminDevice(
+        id: GarminDeviceId('tethered:12345'),
+        name: 'Simulator',
+        reachability: DeviceReachability.reachable,
+        companionInstallState: CompanionInstallState.unknown,
+        transportMode: GarminConnectionMode.tethered,
+        sessionGeneration: 0,
+        transportEndpointReady: true,
+      );
+      gateway.complete([simulator]);
+      await initialization;
+      expect(identical(composition.transportModeGateway, mode), isTrue);
+      expect(events.last, 'repository');
+      expect(composition.deviceDirectory.defaultDeviceId, simulator.id);
+      expect(composition.deviceDirectory.devices.single.isReady, isTrue);
+      expect(await store.readDefaultDeviceId(), fixtureReadyDevice.id);
+      expect(await store.readAuthorizedDevices(), [fixtureReadyDevice]);
+      await composition.dispose();
+      await mode.close();
+    },
+  );
+
   group('cold-process delivery', () {
     for (final platform in ['android', 'ios']) {
       test(
@@ -118,6 +187,11 @@ void main() {
             expect(call.method, 'sendMessage');
             final arguments = call.arguments! as Map<Object?, Object?>;
             final rawDeviceId = arguments['deviceId']! as String;
+            if (platform == 'android') {
+              expect(arguments['transportMode'], 'wireless');
+            } else {
+              expect(arguments.containsKey('transportMode'), isFalse);
+            }
             events.add('send:$rawDeviceId');
             if (!nativeDeviceCache.contains(rawDeviceId)) {
               throw PlatformException(
@@ -142,7 +216,13 @@ void main() {
               ),
               discoveryGateway: _ChannelHydrationGateway(deviceChannel),
               sendQueueRepositoryFactory: () async => repository,
-              sendGateway: MethodChannelGarminSendGateway(channel: sendChannel),
+              sendGateway: MethodChannelGarminSendGateway(
+                channel: sendChannel,
+                platform: platform == 'android'
+                    ? TargetPlatform.android
+                    : TargetPlatform.iOS,
+                flavor: 'prod',
+              ),
               acknowledgementGateway: acknowledgements,
               backgroundScheduler: const UnsupportedBackgroundSendScheduler(),
             ),
@@ -232,7 +312,13 @@ void main() {
               ),
               discoveryGateway: _ChannelHydrationGateway(deviceChannel),
               sendQueueRepositoryFactory: () async => repository,
-              sendGateway: MethodChannelGarminSendGateway(channel: sendChannel),
+              sendGateway: MethodChannelGarminSendGateway(
+                channel: sendChannel,
+                platform: platform == 'android'
+                    ? TargetPlatform.android
+                    : TargetPlatform.iOS,
+                flavor: 'prod',
+              ),
               acknowledgementGateway:
                   const UnsupportedGarminAcknowledgementGateway(),
               backgroundScheduler: const UnsupportedBackgroundSendScheduler(),

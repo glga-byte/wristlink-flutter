@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../domain/device_directory.dart';
+import '../domain/garmin_transport.dart';
 import 'device_presentation_models.dart';
 
 class DevicesScreen extends StatefulWidget {
@@ -20,10 +21,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
     return AnimatedBuilder(
       animation: widget.directory,
       builder: (context, _) {
+        final directory = widget.directory;
+        final devices = directory.devices;
+        final isTransitioning = directory.isTransportTransitioning;
         final presentation = mapDevicesPresentation(
-          devices: widget.directory.devices,
-          refreshError: widget.directory.lastRefreshError,
-          emptyReason: widget.directory.emptyReason,
+          devices: devices,
+          transportMode: directory.transportMode,
+          refreshError: directory.lastRefreshError,
+          emptyReason: directory.emptyReason,
         );
 
         return SafeArea(
@@ -44,7 +49,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   ),
                   IconButton.filledTonal(
                     tooltip: 'Refresh Garmin devices',
-                    onPressed: _refreshing ? null : _refreshDevices,
+                    onPressed: _refreshing || isTransitioning
+                        ? null
+                        : _refreshDevices,
                     icon: _refreshing
                         ? const SizedBox.square(
                             dimension: 18,
@@ -55,6 +62,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 ],
               ),
               const SizedBox(height: 22),
+              if (isTransitioning) const _SwitchingConnection(),
               if (presentation.errorMessage != null) ...[
                 _InlineMessage(
                   icon: Icons.error_outline,
@@ -62,9 +70,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 ),
                 const SizedBox(height: 16),
               ],
-              if (widget.directory.devices.isEmpty)
+              if (devices.isEmpty && !isTransitioning)
                 _EmptyDevices(presentation: presentation)
-              else ...[
+              else if (devices.isNotEmpty) ...[
                 if (presentation.featuredDevice != null) ...[
                   _FeaturedDevice(device: presentation.featuredDevice!),
                   const SizedBox(height: 20),
@@ -72,13 +80,12 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 const Divider(height: 1),
                 for (final row in presentation.rows) _DeviceListItem(row: row),
               ],
-              const SizedBox(height: 30),
-              const _SectionLabel('BEFORE SENDING'),
-              const SizedBox(height: 14),
-              const _GuidanceRow(
-                text:
-                    'Check companion install per device and use the default reachable watch first.',
-              ),
+              if (!isTransitioning) ...[
+                const SizedBox(height: 30),
+                const _SectionLabel('BEFORE SENDING'),
+                const SizedBox(height: 14),
+                _GuidanceRow(text: presentation.connectionGuidance),
+              ],
             ],
           ),
         );
@@ -114,7 +121,16 @@ class DefaultWatchScreen extends StatelessWidget {
       body: AnimatedBuilder(
         animation: directory,
         builder: (context, _) {
-          if (directory.devices.isEmpty) {
+          final devices = directory.devices;
+          final isSimulator =
+              directory.transportMode == GarminConnectionMode.tethered;
+          if (directory.isTransportTransitioning) {
+            return const Padding(
+              padding: EdgeInsets.all(24),
+              child: _SwitchingConnection(),
+            );
+          }
+          if (devices.isEmpty && !isSimulator) {
             return const Center(child: Text('No Garmin devices available'));
           }
 
@@ -124,14 +140,25 @@ class DefaultWatchScreen extends StatelessWidget {
               const _SectionLabel('SEND TARGET'),
               const SizedBox(height: 8),
               Text(
-                'Choose the watch WristLink sends to first.',
+                isSimulator
+                    ? devices.isEmpty
+                          ? 'No Connect IQ simulator'
+                          : 'WristLink automatically selects the Connect IQ simulator.'
+                    : 'Choose the watch WristLink sends to first.',
                 style: Theme.of(context).textTheme.bodyLarge,
               ),
               const SizedBox(height: 16),
-              for (final device in directory.devices)
+              for (final device in devices)
                 _DefaultWatchRow(
                   row: mapDeviceRow(device),
-                  onTap: () => directory.setDefaultDevice(device.id),
+                  onTap: isSimulator
+                      ? null
+                      : () => directory.setDefaultDevice(device.id),
+                ),
+              if (isSimulator && devices.every((device) => !device.isReady))
+                const Padding(
+                  padding: EdgeInsets.only(top: 16),
+                  child: Text(simulatorConnectionGuidance),
                 ),
             ],
           );
@@ -145,7 +172,7 @@ class _DefaultWatchRow extends StatelessWidget {
   const _DefaultWatchRow({required this.row, required this.onTap});
 
   final DeviceRowModel row;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -153,7 +180,7 @@ class _DefaultWatchRow extends StatelessWidget {
       children: [
         ListTile(
           contentPadding: EdgeInsets.zero,
-          leading: _DeviceIcon(color: row.accentColor),
+          leading: _DeviceIcon(color: row.accentColor, icon: row.icon),
           title: Text(
             row.name,
             style: const TextStyle(fontWeight: FontWeight.w800),
@@ -163,6 +190,7 @@ class _DefaultWatchRow extends StatelessWidget {
               ? const Icon(Icons.check_circle, color: Color(0xFF2F7D80))
               : const Icon(Icons.circle_outlined),
           onTap: onTap,
+          selected: row.isDefault,
         ),
         const Divider(height: 1),
       ],
@@ -208,15 +236,6 @@ class _FeaturedDevice extends StatelessWidget {
               device.detail,
               style: textTheme.bodyMedium?.copyWith(color: Colors.white70),
             ),
-            const SizedBox(height: 14),
-            const Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                _DarkChip('Companion installed'),
-                _DarkChip('Reachable now'),
-              ],
-            ),
           ],
         ),
       ),
@@ -239,7 +258,7 @@ class _DeviceListItem extends StatelessWidget {
           padding: const EdgeInsets.symmetric(vertical: 20),
           child: Row(
             children: [
-              _DeviceIcon(color: row.accentColor),
+              _DeviceIcon(color: row.accentColor, icon: row.icon),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -277,9 +296,10 @@ class _DeviceListItem extends StatelessWidget {
 }
 
 class _DeviceIcon extends StatelessWidget {
-  const _DeviceIcon({required this.color});
+  const _DeviceIcon({required this.color, required this.icon});
 
   final Color color;
+  final IconData icon;
 
   @override
   Widget build(BuildContext context) {
@@ -288,9 +308,9 @@ class _DeviceIcon extends StatelessWidget {
         color: color,
         borderRadius: BorderRadius.circular(8),
       ),
-      child: const SizedBox.square(
+      child: SizedBox.square(
         dimension: 36,
-        child: Icon(Icons.watch, color: Colors.white, size: 18),
+        child: Icon(icon, color: Colors.white, size: 18),
       ),
     );
   }
@@ -322,26 +342,16 @@ class _StatusPill extends StatelessWidget {
   }
 }
 
-class _DarkChip extends StatelessWidget {
-  const _DarkChip(this.label);
-
-  final String label;
+class _SwitchingConnection extends StatelessWidget {
+  const _SwitchingConnection();
 
   @override
   Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: Border.all(color: Colors.white38),
-        borderRadius: BorderRadius.circular(18),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        child: Text(
-          label,
-          style: Theme.of(
-            context,
-          ).textTheme.labelMedium?.copyWith(color: Colors.white),
-        ),
+    return Semantics(
+      liveRegion: true,
+      child: const Padding(
+        padding: EdgeInsets.only(bottom: 16),
+        child: Text(garminConnectionSwitching),
       ),
     );
   }

@@ -64,23 +64,38 @@ class GarminDeviceQueryOwnerTest {
     }
 
     @Test
-    fun deviceCallbacksRequireCurrentGenerationAndObjectIdentity() {
-        val currentDevice = Any()
-
-        assertTrue(garminDeviceCallbackIsCurrent(3, 3, currentDevice, currentDevice))
-        assertFalse(garminDeviceCallbackIsCurrent(3, 3, null, currentDevice))
-        assertFalse(garminDeviceCallbackIsCurrent(4, 3, currentDevice, currentDevice))
-        assertFalse(garminDeviceCallbackIsCurrent(3, 3, Any(), currentDevice))
+    fun deviceCallbacksUseCurrentRegistrationAndStableSdkIdentity() {
+        val discovered = com.garmin.android.connectiq.IQDevice(12345L, "Simulator")
+        val callback = com.garmin.android.connectiq.IQDevice(12345L, "Simulator")
+        assertTrue(discovered !== callback)
+        assertTrue(garminDeviceCallbackIsCurrent(3, 3, discovered.deviceIdentifier, callback.deviceIdentifier))
+        assertFalse(garminDeviceCallbackIsCurrent(null, 3, 12345L, 12345L))
+        assertFalse(garminDeviceCallbackIsCurrent(4, 3, 12345L, 12345L))
+        assertFalse(garminDeviceCallbackIsCurrent(3, 3, 12345L, 54321L))
     }
 
     @Test
-    fun appCallbacksRequireCurrentDeviceAppAndSdkGeneration() {
-        val device = Any()
-        val app = Any()
+    fun wirelessAppCallbacksRequireCurrentRegistrationAndMatchingConfiguredAppId() {
+        val configured = "6F0A9BF688EB4E6F90012ECAEE68B11D"
+        val callback = com.garmin.android.connectiq.IQApp("6f0a9bf6-88eb-4e6f-9001-2ecaee68b11d", 1)
+        val mode = GarminConnectionMode.WIRELESS
+        assertTrue(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 12345L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, 6, 5, 12345L, 12345L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, null, 5, 12345L, 12345L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 54321L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 12345L, configured, "other"))
+        assertFalse(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 12345L, configured, ""))
+    }
 
-        assertTrue(garminAppCallbackIsCurrent(5, 5, device, device, app, app))
-        assertFalse(garminAppCallbackIsCurrent(6, 5, device, device, app, app))
-        assertFalse(garminAppCallbackIsCurrent(5, 5, null, device, app, app))
-        assertFalse(garminAppCallbackIsCurrent(5, 5, device, device, null, app))
+    @Test
+    fun tetheredCallbackAliasIsValidOnlyForCurrentSimulatorRegistration() {
+        val configured = "6F0A9BF688EB4E6F90012ECAEE68B11D"
+        val callback = com.garmin.android.connectiq.IQApp("", "Simulator App", 1)
+        val mode = GarminConnectionMode.TETHERED
+        assertTrue(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 12345L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, 6, 5, 12345L, 12345L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, null, 5, 12345L, 12345L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 54321L, configured, callback.applicationId))
+        assertFalse(garminAppCallbackIsCurrent(mode, 5, 5, 12345L, 12345L, "", callback.applicationId))
     }
 }

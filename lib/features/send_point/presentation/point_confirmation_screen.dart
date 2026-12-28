@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../devices/domain/device_directory.dart';
-import '../../devices/domain/garmin_device.dart';
+import '../../devices/presentation/device_presentation_models.dart';
 import '../../payloads/message_contract.dart';
 import '../../send_queue/data/send_queue_repository.dart';
 import '../../send_queue/domain/send_queue_record.dart';
@@ -54,8 +54,12 @@ class _PointConfirmationScreenState extends State<PointConfirmationScreen> {
     super.dispose();
   }
 
-  Future<void> _submit(_PointReadiness readiness) async {
-    if (_submitting || !_formKey.currentState!.validate()) return;
+  Future<void> _submit(PointConfirmationReadiness readiness) async {
+    if (_submitting ||
+        widget.deviceDirectory.isTransportTransitioning ||
+        !_formKey.currentState!.validate()) {
+      return;
+    }
     final device = readiness.device;
     if (!readiness.canSubmit || device == null) return;
 
@@ -106,8 +110,11 @@ class _PointConfirmationScreenState extends State<PointConfirmationScreen> {
     return AnimatedBuilder(
       animation: widget.deviceDirectory,
       builder: (context, _) {
-        final readiness = _mapReadiness(
+        final isTransitioning = widget.deviceDirectory.isTransportTransitioning;
+        final readiness = mapPointConfirmationReadiness(
           widget.deviceDirectory.resolveSendTarget(),
+          transportMode: widget.deviceDirectory.transportMode,
+          isTransitioning: isTransitioning,
         );
         return Scaffold(
           appBar: AppBar(
@@ -181,7 +188,11 @@ class _PointConfirmationScreenState extends State<PointConfirmationScreen> {
                   ),
                   const SizedBox(height: 24),
                   _ReadinessPanel(readiness: readiness),
-                  if (!readiness.canSubmit) ...[
+                  if (readiness.connectionGuidance case final guidance?) ...[
+                    const SizedBox(height: 12),
+                    Text(guidance),
+                  ],
+                  if (!readiness.canSubmit && !isTransitioning) ...[
                     const SizedBox(height: 12),
                     OutlinedButton.icon(
                       onPressed: widget.onOpenDevices,
@@ -219,7 +230,7 @@ class _PointConfirmationScreenState extends State<PointConfirmationScreen> {
                           : Text(
                               readiness.willQueue
                                   ? 'Queue point'
-                                  : 'Send to watch',
+                                  : readiness.sendActionLabel,
                             ),
                     ),
                   ),
@@ -298,7 +309,7 @@ class _CoordinateCard extends StatelessWidget {
 class _ReadinessPanel extends StatelessWidget {
   const _ReadinessPanel({required this.readiness});
 
-  final _PointReadiness readiness;
+  final PointConfirmationReadiness readiness;
 
   @override
   Widget build(BuildContext context) {
@@ -307,13 +318,13 @@ class _ReadinessPanel extends StatelessWidget {
         _ReadinessRow(
           label: readiness.watchLabel,
           state: readiness.watchState,
-          ok: readiness.device != null,
+          ok: readiness.canSubmit && !readiness.willQueue,
         ),
         const Divider(),
         _ReadinessRow(
-          label: readiness.companionLabel,
-          state: readiness.companionState,
-          ok: readiness.companionReady,
+          label: readiness.appLabel,
+          state: readiness.appState,
+          ok: readiness.appReady,
         ),
       ],
     );
@@ -362,74 +373,6 @@ class _ReadinessRow extends StatelessWidget {
       ),
     );
   }
-}
-
-class _PointReadiness {
-  const _PointReadiness({
-    required this.device,
-    required this.canSubmit,
-    required this.willQueue,
-    required this.companionReady,
-    required this.watchLabel,
-    required this.watchState,
-    required this.companionLabel,
-    required this.companionState,
-    required this.setupActionLabel,
-    required this.deliveryMessage,
-  });
-
-  final GarminDevice? device;
-  final bool canSubmit;
-  final bool willQueue;
-  final bool companionReady;
-  final String watchLabel;
-  final String watchState;
-  final String companionLabel;
-  final String companionState;
-  final String setupActionLabel;
-  final String deliveryMessage;
-}
-
-_PointReadiness _mapReadiness(SendTargetResolution resolution) {
-  if (resolution case SendTargetReady(:final device)) {
-    return _PointReadiness(
-      device: device,
-      canSubmit: true,
-      willQueue: false,
-      companionReady: true,
-      watchLabel: '${device.name} found',
-      watchState: 'ready',
-      companionLabel: 'Companion app installed',
-      companionState: 'ok',
-      setupActionLabel: 'Open Devices',
-      deliveryMessage: 'WristLink will attempt delivery immediately.',
-    );
-  }
-  final unavailable = resolution as SendTargetUnavailable;
-  final device = unavailable.device;
-  final companionReady =
-      device?.companionInstallState == CompanionInstallState.installed;
-  final knownOffline =
-      device != null &&
-      companionReady &&
-      (unavailable.reason == SendTargetUnavailableReason.defaultDeviceOffline ||
-          unavailable.reason == SendTargetUnavailableReason.deviceNotReady);
-  return _PointReadiness(
-    device: device,
-    canSubmit: knownOffline,
-    willQueue: knownOffline,
-    companionReady: companionReady,
-    watchLabel: device == null ? 'No default watch found' : device.name,
-    watchState: knownOffline ? 'offline' : 'setup needed',
-    companionLabel: companionReady
-        ? 'Companion app installed'
-        : 'Companion app missing or not confirmed',
-    companionState: companionReady ? 'ok' : 'setup',
-    setupActionLabel: device == null ? 'Choose default watch' : 'Set up watch',
-    deliveryMessage: knownOffline
-        ? 'The point will stay queued and retry when the watch reconnects.'
-        : 'Complete watch setup before creating a queue record.',
-  );
 }
 
 String _sourceEyebrow(PointDraftSource source) => switch (source) {

@@ -2,6 +2,12 @@ import 'package:flutter/material.dart';
 
 import '../domain/device_directory.dart';
 import '../domain/garmin_device.dart';
+import '../domain/garmin_device_id_codec.dart';
+import '../domain/garmin_transport.dart';
+
+const garminConnectionSwitching = 'Switching Garmin connection…';
+const simulatorConnectionGuidance =
+    'Connect over ADB and run the WristLink Connect IQ app in the simulator.';
 
 class DevicesPresentation {
   const DevicesPresentation({
@@ -10,6 +16,7 @@ class DevicesPresentation {
     required this.emptyTitle,
     required this.emptyMessage,
     required this.errorMessage,
+    required this.connectionGuidance,
   });
 
   final DeviceRowModel? featuredDevice;
@@ -17,6 +24,7 @@ class DevicesPresentation {
   final String emptyTitle;
   final String emptyMessage;
   final String? errorMessage;
+  final String connectionGuidance;
 }
 
 class DeviceRowModel {
@@ -28,6 +36,7 @@ class DeviceRowModel {
     required this.statusColor,
     required this.accentColor,
     required this.isDefault,
+    required this.icon,
   });
 
   final GarminDeviceId id;
@@ -37,27 +46,34 @@ class DeviceRowModel {
   final Color statusColor;
   final Color accentColor;
   final bool isDefault;
+  final IconData icon;
 }
 
 DevicesPresentation mapDevicesPresentation({
   required List<GarminDevice> devices,
+  GarminConnectionMode transportMode = GarminConnectionMode.wireless,
   GarminDiscoveryError? refreshError,
   DeviceDirectoryEmptyReason? emptyReason,
 }) {
-  final rows = devices.map(mapDeviceRow).toList(growable: false);
-  final featuredCandidates = rows.where((row) {
-    return row.isDefault && row.status == 'connected';
-  });
-  final featured = featuredCandidates.isEmpty ? null : featuredCandidates.first;
+  final featured = devices
+      .where((device) => device.isDefault && device.isReady)
+      .map(mapDeviceRow)
+      .firstOrNull;
 
   return DevicesPresentation(
     featuredDevice: featured,
-    rows: rows.where((row) => row.id != featured?.id).toList(growable: false),
+    rows: devices
+        .where((device) => device.id != featured?.id)
+        .map(mapDeviceRow)
+        .toList(growable: false),
     emptyTitle: _emptyTitle(emptyReason),
     emptyMessage: _emptyMessage(emptyReason),
     errorMessage: refreshError == null
         ? null
         : _discoveryErrorMessage(refreshError),
+    connectionGuidance: transportMode == GarminConnectionMode.tethered
+        ? simulatorConnectionGuidance
+        : 'Check companion install per device and use the default reachable watch first.',
   );
 }
 
@@ -70,10 +86,25 @@ DeviceRowModel mapDeviceRow(GarminDevice device) {
     statusColor: _statusColor(device),
     accentColor: _accentColor(device),
     isDefault: device.isDefault,
+    icon: device.transportMode == GarminConnectionMode.tethered
+        ? Icons.monitor_outlined
+        : Icons.watch,
   );
 }
 
 String _detail(GarminDevice device) {
+  if (device.transportMode == GarminConnectionMode.tethered) {
+    return [
+      if (device.isDefault) 'Default target',
+      switch (device.reachability) {
+        DeviceReachability.reachable => 'ADB connected',
+        DeviceReachability.offline => 'ADB disconnected',
+        _ => 'ADB connection unavailable',
+      },
+      if (device.reachability == DeviceReachability.reachable)
+        device.isReady ? 'App endpoint ready' : 'App endpoint unavailable',
+    ].join(' · ');
+  }
   final reachability = switch (device.reachability) {
     DeviceReachability.reachable => 'Reachable now',
     DeviceReachability.nearby => 'Nearby',
@@ -104,7 +135,11 @@ String _status(GarminDevice device) {
       DeviceReachability.failed => 'failed',
       _ => 'testing',
     },
-    DeviceReadiness.unavailable => 'offline',
+    DeviceReadiness.unavailable =>
+      device.transportMode == GarminConnectionMode.tethered &&
+              device.reachability == DeviceReachability.reachable
+          ? 'not ready'
+          : 'offline',
   };
 }
 
@@ -144,6 +179,7 @@ String _discoveryErrorMessage(GarminDiscoveryError error) {
       'Garmin Connect IQ SDK is unavailable.',
     GarminDiscoveryErrorCode.invalidPayload =>
       'Garmin discovery returned an invalid device payload.',
+    GarminDiscoveryErrorCode.querySuperseded => error.message,
     GarminDiscoveryErrorCode.nativeFailure => error.message,
   };
 }
@@ -152,6 +188,8 @@ String _emptyTitle(DeviceDirectoryEmptyReason? reason) {
   return switch (reason) {
     DeviceDirectoryEmptyReason.unsupportedPlatform =>
       'Garmin discovery unavailable',
+    DeviceDirectoryEmptyReason.simulatorUnavailable =>
+      'No Connect IQ simulator',
     DeviceDirectoryEmptyReason.noAuthorizedDevices ||
     null => 'No Garmin devices',
   };
@@ -161,6 +199,8 @@ String _emptyMessage(DeviceDirectoryEmptyReason? reason) {
   return switch (reason) {
     DeviceDirectoryEmptyReason.unsupportedPlatform =>
       'Use a supported Android or iOS device to authorize Garmin Connect IQ devices.',
+    DeviceDirectoryEmptyReason.simulatorUnavailable =>
+      'Start the simulator, then refresh devices.',
     DeviceDirectoryEmptyReason.noAuthorizedDevices ||
     null => 'Refresh to authorize Garmin Connect IQ devices.',
   };
@@ -179,8 +219,28 @@ class ShareConfirmReadiness {
 }
 
 ShareConfirmReadiness mapShareConfirmReadiness(
-  SendTargetResolution resolution,
-) {
+  SendTargetResolution resolution, {
+  GarminConnectionMode transportMode = GarminConnectionMode.wireless,
+}) {
+  final target = switch (resolution) {
+    SendTargetReady(:final device) => device,
+    SendTargetUnavailable(:final device) => device,
+  };
+  if ((target?.transportMode ?? transportMode) ==
+      GarminConnectionMode.tethered) {
+    final isReady = resolution is SendTargetReady;
+    return ShareConfirmReadiness(
+      foundWatchLabel: target == null
+          ? 'No Connect IQ simulator found'
+          : isReady
+          ? '${target.name} found'
+          : '${target.name} not ready',
+      companionInstalledLabel: isReady
+          ? 'Simulator app endpoint ready'
+          : 'Simulator app endpoint unavailable',
+      canSend: isReady,
+    );
+  }
   return switch (resolution) {
     SendTargetReady(:final device) => ShareConfirmReadiness(
       foundWatchLabel: '${device.name} found',
@@ -199,4 +259,151 @@ ShareConfirmReadiness mapShareConfirmReadiness(
         canSend: false,
       ),
   };
+}
+
+class PointConfirmationReadiness {
+  const PointConfirmationReadiness({
+    required this.device,
+    required this.canSubmit,
+    required this.willQueue,
+    required this.appReady,
+    required this.watchLabel,
+    required this.watchState,
+    required this.appLabel,
+    required this.appState,
+    required this.setupActionLabel,
+    required this.deliveryMessage,
+    this.sendActionLabel = 'Send to watch',
+    this.connectionGuidance,
+  });
+
+  final GarminDevice? device;
+  final bool canSubmit;
+  final bool willQueue;
+  final bool appReady;
+  final String watchLabel;
+  final String watchState;
+  final String appLabel;
+  final String appState;
+  final String setupActionLabel;
+  final String deliveryMessage;
+  final String sendActionLabel;
+  final String? connectionGuidance;
+}
+
+PointConfirmationReadiness mapPointConfirmationReadiness(
+  SendTargetResolution resolution, {
+  required GarminConnectionMode transportMode,
+  bool isTransitioning = false,
+}) {
+  final target = switch (resolution) {
+    SendTargetReady(:final device) => device,
+    SendTargetUnavailable(:final device) => device,
+  };
+  final isSimulator =
+      (target?.transportMode ?? transportMode) == GarminConnectionMode.tethered;
+  if (isTransitioning) {
+    return PointConfirmationReadiness(
+      device: target,
+      canSubmit: false,
+      willQueue: false,
+      appReady: false,
+      watchLabel: target?.name ?? 'Garmin send target',
+      watchState: 'unavailable',
+      appLabel: 'App connection unavailable',
+      appState: 'unavailable',
+      setupActionLabel: 'Open Devices',
+      sendActionLabel: isSimulator ? 'Send to simulator' : 'Send to watch',
+      deliveryMessage: garminConnectionSwitching,
+    );
+  }
+  if (isSimulator) {
+    final isReady = resolution is SendTargetReady;
+    final canQueue = target != null && !isReady;
+    return PointConfirmationReadiness(
+      device: target,
+      canSubmit: isReady || canQueue,
+      willQueue: canQueue,
+      appReady: isReady,
+      watchLabel: target == null
+          ? 'No Connect IQ simulator found'
+          : isReady
+          ? '${target.name} found'
+          : target.name,
+      watchState: isReady
+          ? 'ready'
+          : target == null
+          ? 'setup needed'
+          : target.reachability == DeviceReachability.reachable
+          ? 'not ready'
+          : 'offline',
+      appLabel: isReady
+          ? 'Simulator app endpoint ready'
+          : 'Simulator app endpoint unavailable',
+      appState: isReady ? 'ok' : 'unavailable',
+      setupActionLabel: 'Open Devices',
+      sendActionLabel: 'Send to simulator',
+      deliveryMessage: isReady
+          ? 'WristLink will attempt delivery immediately.'
+          : canQueue
+          ? 'The point will stay queued until the simulator is ready.'
+          : 'Connect the simulator before creating a queue record.',
+      connectionGuidance: isReady ? null : simulatorConnectionGuidance,
+    );
+  }
+
+  if (resolution case SendTargetReady(:final device)) {
+    return PointConfirmationReadiness(
+      device: device,
+      canSubmit: true,
+      willQueue: false,
+      appReady: true,
+      watchLabel: '${device.name} found',
+      watchState: 'ready',
+      appLabel: 'Companion app installed',
+      appState: 'ok',
+      setupActionLabel: 'Open Devices',
+      deliveryMessage: 'WristLink will attempt delivery immediately.',
+    );
+  }
+  final unavailable = resolution as SendTargetUnavailable;
+  final device = unavailable.device;
+  final appReady =
+      device?.companionInstallState == CompanionInstallState.installed;
+  final knownOffline =
+      device != null &&
+      appReady &&
+      (unavailable.reason == SendTargetUnavailableReason.defaultDeviceOffline ||
+          unavailable.reason == SendTargetUnavailableReason.deviceNotReady);
+  return PointConfirmationReadiness(
+    device: device,
+    canSubmit: knownOffline,
+    willQueue: knownOffline,
+    appReady: appReady,
+    watchLabel: device == null ? 'No default watch found' : device.name,
+    watchState: knownOffline ? 'offline' : 'setup needed',
+    appLabel: appReady
+        ? 'Companion app installed'
+        : 'Companion app missing or not confirmed',
+    appState: appReady ? 'ok' : 'setup',
+    setupActionLabel: device == null ? 'Choose default watch' : 'Set up watch',
+    deliveryMessage: knownOffline
+        ? 'The point will stay queued and retry when the watch reconnects.'
+        : 'Complete watch setup before creating a queue record.',
+  );
+}
+
+bool isTetheredDeliveryTarget(GarminDeviceId? deviceId) =>
+    const GarminDeviceIdCodec().tryMode(deviceId) ==
+    GarminConnectionMode.tethered;
+
+String mapDeliveryTargetName(
+  GarminDeviceId? deviceId,
+  List<GarminDevice> devices,
+) {
+  final target = devices.where((device) => device.id == deviceId).firstOrNull;
+  return target?.name ??
+      (isTetheredDeliveryTarget(deviceId)
+          ? 'Connect IQ Simulator'
+          : 'Selected watch');
 }

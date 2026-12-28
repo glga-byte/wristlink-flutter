@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../features/developer_tools/presentation/developer_tools_screen.dart';
 import '../features/devices/domain/device_directory.dart';
+import '../features/devices/domain/garmin_transport.dart';
+import '../features/devices/presentation/device_presentation_models.dart';
 import '../features/devices/presentation/devices_screen.dart' as devices;
+import '../features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import '../features/home/home_screen.dart';
 import '../features/send_queue/domain/send_queue_record.dart';
 import '../features/send_queue/presentation/queue_screen.dart';
@@ -11,6 +14,7 @@ import '../features/send_queue/presentation/send_queue_controller.dart';
 class WristLinkAppShell extends StatefulWidget {
   const WristLinkAppShell({
     required this.deviceDirectory,
+    required this.transportModeGateway,
     required this.queueController,
     required this.selectedTab,
     required this.onManualPoint,
@@ -19,6 +23,7 @@ class WristLinkAppShell extends StatefulWidget {
   });
 
   final DeviceDirectoryController deviceDirectory;
+  final GarminTransportModeGateway transportModeGateway;
   final SendQueueController queueController;
   final ValueNotifier<int> selectedTab;
   final VoidCallback onManualPoint;
@@ -67,7 +72,10 @@ class _WristLinkAppShellState extends State<WristLinkAppShell> {
             onRecordTap: widget.onQueueRecordTap,
           ),
           devices.DevicesScreen(directory: widget.deviceDirectory),
-          SettingsScreen(deviceDirectory: widget.deviceDirectory),
+          SettingsScreen(
+            deviceDirectory: widget.deviceDirectory,
+            transportModeGateway: widget.transportModeGateway,
+          ),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -102,9 +110,14 @@ class _WristLinkAppShellState extends State<WristLinkAppShell> {
 }
 
 class SettingsScreen extends StatelessWidget {
-  const SettingsScreen({required this.deviceDirectory, super.key});
+  const SettingsScreen({
+    required this.deviceDirectory,
+    required this.transportModeGateway,
+    super.key,
+  });
 
   final DeviceDirectoryController deviceDirectory;
+  final GarminTransportModeGateway transportModeGateway;
 
   @override
   Widget build(BuildContext context) {
@@ -132,7 +145,13 @@ class SettingsScreen extends StatelessWidget {
               return _SettingsRow(
                 icon: Icons.watch_outlined,
                 title: 'Default watch',
-                detail: defaultDevice?.name ?? 'Choose target watch',
+                detail: deviceDirectory.isTransportTransitioning
+                    ? garminConnectionSwitching
+                    : defaultDevice?.name ??
+                          (deviceDirectory.transportMode ==
+                                  GarminConnectionMode.tethered
+                              ? 'No Connect IQ simulator'
+                              : 'Choose target watch'),
                 onTap: () {
                   Navigator.of(context).push(
                     MaterialPageRoute<void>(
@@ -150,20 +169,22 @@ class SettingsScreen extends StatelessWidget {
             title: 'Background sending',
             detail: 'Retry when watch reconnects',
           ),
-          _SettingsRow(
-            icon: Icons.code_rounded,
-            title: 'Developer Tools',
-            detail: 'Emulator device and bridge states',
-            iconColor: Color(0xFFFFCF33),
-            iconBackgroundColor: Color(0xFF111111),
-            onTap: () {
-              Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => const DeveloperToolsScreen(),
-                ),
-              );
-            },
-          ),
+          if (transportModeGateway.isSupported)
+            _SettingsRow(
+              icon: Icons.code_rounded,
+              title: 'Developer Tools',
+              detail: 'Connect IQ Simulator',
+              iconColor: const Color(0xFFFFCF33),
+              iconBackgroundColor: const Color(0xFF111111),
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) =>
+                        DeveloperToolsScreen(modeGateway: transportModeGateway),
+                  ),
+                );
+              },
+            ),
           const _SettingsRow(
             icon: Icons.info_outline,
             title: 'About WristLink',

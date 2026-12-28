@@ -2,25 +2,36 @@ package com.wristlink.wristlink_flutter
 
 internal enum class GarminDeviceQueryPublication { PUBLISHED, SUPERSEDED }
 
-internal fun <Device> garminDeviceCallbackIsCurrent(
-    snapshotGeneration: Int,
-    callbackGeneration: Int,
-    currentDevice: Device?,
-    callbackDevice: Device,
+internal fun garminDeviceCallbackIsCurrent(
+    registrationGeneration: Long?,
+    callbackGeneration: Long,
+    registeredDeviceId: Long,
+    callbackDeviceId: Long,
 ): Boolean =
-    snapshotGeneration == callbackGeneration && currentDevice === callbackDevice
+    registrationGeneration == callbackGeneration && registeredDeviceId == callbackDeviceId
 
-internal fun <Device, App> garminAppCallbackIsCurrent(
-    snapshotGeneration: Int,
-    callbackGeneration: Int,
-    currentDevice: Device?,
-    callbackDevice: Device,
-    currentApp: App?,
-    callbackApp: App,
+internal fun garminAppCallbackIsCurrent(
+    mode: GarminConnectionMode,
+    registrationGeneration: Long?,
+    callbackGeneration: Long,
+    registeredDeviceId: Long,
+    callbackDeviceId: Long,
+    configuredAppId: String,
+    callbackAppId: String,
 ): Boolean =
-    snapshotGeneration == callbackGeneration &&
-        currentDevice === callbackDevice &&
-        currentApp === callbackApp
+    garminDeviceCallbackIsCurrent(
+        registrationGeneration,
+        callbackGeneration,
+        registeredDeviceId,
+        callbackDeviceId,
+    ) && when (mode) {
+        GarminConnectionMode.WIRELESS ->
+            GarminBridgeMapping.appIdsMatch(configuredAppId, callbackAppId)
+        // The SDK ADB receiver dispatches app messages using an empty ID.
+        // This alias is never the configured app handle used to send.
+        GarminConnectionMode.TETHERED ->
+            configuredAppId.isNotBlank() && callbackAppId.isEmpty()
+    }
 
 /** Keeps the last valid cache visible until the newest query publishes atomically. */
 internal class GarminDeviceQueryOwner<Snapshot>(initialSnapshot: Snapshot) {
@@ -37,6 +48,9 @@ internal class GarminDeviceQueryOwner<Snapshot>(initialSnapshot: Snapshot) {
         currentGeneration = nextGeneration
         return nextGeneration
     }
+
+    @Synchronized
+    fun isCurrent(generation: Int): Boolean = currentGeneration == generation
 
     @Synchronized
     fun publish(
