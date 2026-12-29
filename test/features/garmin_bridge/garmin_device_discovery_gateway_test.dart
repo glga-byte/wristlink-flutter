@@ -16,6 +16,52 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
+  test('maps SDK simulator and physical ids to distinct namespaces', () {
+    final physical = <Object?, Object?>{
+      'id': '12345',
+      'name': 'Forerunner',
+      'transportMode': 'wireless',
+    };
+    final simulator = <Object?, Object?>{
+      'id': '12345',
+      'name': 'Simulator',
+      'transportMode': 'tethered',
+      'sessionGeneration': 2,
+    };
+
+    final devices = mapNativeDeviceList([physical, simulator]);
+
+    expect(devices.first.id, const GarminDeviceId('physical:12345'));
+    expect(devices.last.id, const GarminDeviceId('tethered:12345'));
+    expect(devices.last.name, 'Simulator');
+  });
+
+  test('rejects malformed or unsupported native transport identities', () {
+    for (final payload in <Map<Object?, Object?>>[
+      {'id': '12345', 'transportMode': 'emulator'},
+      {'id': '12345', 'transportMode': 1},
+      {
+        'id': 'tethered:12345',
+        'transportMode': 'tethered',
+        'sessionGeneration': 2,
+      },
+      {'id': 'Simulator', 'transportMode': 'tethered', 'sessionGeneration': 2},
+      {'id': 'emulator:12345'},
+    ]) {
+      expect(
+        () => mapNativeDevice({'name': 'Garmin', ...payload}),
+        throwsA(
+          isA<GarminDiscoveryError>().having(
+            (error) => error.code,
+            'code',
+            GarminDiscoveryErrorCode.invalidPayload,
+          ),
+        ),
+        reason: payload.toString(),
+      );
+    }
+  });
+
   test('times out when native discovery never completes', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (_) => Completer<Object?>().future);

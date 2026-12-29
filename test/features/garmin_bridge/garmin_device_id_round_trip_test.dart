@@ -19,7 +19,7 @@ void main() {
   });
 
   test(
-    'Android numeric and iOS UUID discovery ids round-trip through Dart sends',
+    'Android physical and tethered numeric ids and iOS UUIDs round-trip through Dart sends',
     () async {
       final fixtureCases = await _loadFixtureCases();
       final calls = <MethodCall>[];
@@ -28,10 +28,15 @@ void main() {
             calls.add(call);
             return null;
           });
-      final gateway = MethodChannelGarminSendGateway(channel: channel);
-
       for (final fixtureCase in fixtureCases) {
         final device = mapNativeDevice(fixtureCase.discoveryPayload);
+        final isTethered = fixtureCase.platform == 'android-tethered';
+        final isIOS = fixtureCase.platform == 'ios';
+        final gateway = MethodChannelGarminSendGateway(
+          channel: channel,
+          platform: isIOS ? TargetPlatform.iOS : TargetPlatform.android,
+          flavor: isTethered ? 'dev' : 'prod',
+        );
 
         expect(
           device.id,
@@ -44,7 +49,18 @@ void main() {
           reason: fixtureCase.platform,
         );
 
-        await gateway.sendMessage(deviceId: device.id, message: _message);
+        await gateway.sendMessage(
+          deviceId: device.id,
+          message: _message,
+          admission: isTethered
+              ? (
+                  session: device.transportSession!,
+                  deviceId: device.id,
+                  messageId: _message.id,
+                  token: 'admission-1',
+                )
+              : null,
+        );
 
         final arguments = calls.last.arguments! as Map<Object?, Object?>;
         expect(
@@ -52,10 +68,19 @@ void main() {
           fixtureCase.rawDeviceId,
           reason: fixtureCase.platform,
         );
-        expect(arguments['deviceId'], isNot(startsWith('physical:')));
+        expect(arguments, {
+          'deviceId': fixtureCase.rawDeviceId,
+          'message': _message.toJson(),
+          if (!isIOS) 'transportMode': isTethered ? 'tethered' : 'wireless',
+          if (isTethered) ...{
+            'sessionGeneration': 4,
+            'admissionToken': 'admission-1',
+            'messageId': _message.id,
+          },
+        });
       }
 
-      expect(calls, hasLength(2));
+      expect(calls, hasLength(3));
     },
   );
 }

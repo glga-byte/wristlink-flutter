@@ -5,9 +5,11 @@ import 'package:wristlink_flutter/app/platform/garmin_device_discovery_gateway_p
 import 'package:wristlink_flutter/features/devices/data/in_memory_device_settings_store.dart';
 import 'package:wristlink_flutter/features/devices/data/local_device_directory.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_acknowledgement_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_device_discovery_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_send_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import 'package:wristlink_flutter/features/payloads/message_contract.dart';
 import 'package:wristlink_flutter/features/send_queue/application/send_queue_delivery_coordinator.dart';
 import 'package:wristlink_flutter/features/send_queue/background/background_send_entrypoint.dart';
@@ -15,6 +17,8 @@ import 'package:wristlink_flutter/features/send_queue/background/background_send
 import 'package:wristlink_flutter/features/send_queue/background/workmanager_background_send_scheduler.dart';
 import 'package:wristlink_flutter/features/send_queue/data/send_queue_repository.dart';
 import 'package:wristlink_flutter/features/send_queue/domain/send_queue_record.dart';
+
+import '../../support/device_directory_fakes.dart';
 
 void main() {
   group('mobile Garmin discovery gateway provider', () {
@@ -157,6 +161,82 @@ void main() {
   });
 
   group('background headless execution', () {
+    test(
+      'actual background composition restores selected tethered mode before transport hydration',
+      () async {
+        final events = <String>[];
+        final mode = FakeTransportModeGateway(
+          const GarminTransportState(
+            session: (mode: GarminConnectionMode.tethered, generation: 0),
+            isTransitioning: false,
+          ),
+          events: events,
+        );
+        final store = InMemoryDeviceSettingsStore(
+          defaultDeviceId: _readyDevice.id,
+          authorizedDevices: const [_readyDevice],
+        );
+        const simulator = GarminDevice(
+          id: GarminDeviceId('tethered:12345'),
+          name: 'Simulator',
+          reachability: DeviceReachability.reachable,
+          companionInstallState: CompanionInstallState.unknown,
+          transportMode: GarminConnectionMode.tethered,
+          sessionGeneration: 0,
+          transportEndpointReady: true,
+        );
+        final now = DateTime.now().toUtc();
+        final queued = _record(now, device: simulator);
+        final repository = _SingleRecordRepository(queued, events: events);
+        final acknowledgements = _FakeAcknowledgementGateway();
+        final sendGateway = _AcceptingSendGateway(
+          acknowledgements,
+          now,
+          events: events,
+        );
+        final composition = await createBackgroundSendComposition(
+          queueRepository: repository,
+          deviceSettingsStore: store,
+          discoveryGateway: const FixedDeviceDiscoveryGateway([simulator]),
+          transportModeGateway: mode,
+          sendGateway: sendGateway,
+          acknowledgementGateway: acknowledgements,
+          backgroundScheduler: _RecordingScheduler(
+            BackgroundSendPlatform.android,
+          ),
+        );
+        expect(events, ['mode:tethered']);
+        expect(
+          composition.deviceDirectory.transportMode,
+          GarminConnectionMode.tethered,
+        );
+        expect(composition.deviceDirectory.devices, isEmpty);
+
+        final success = await executeBackgroundSendTask(
+          compositionFactory: () async => composition,
+        );
+        expect(success, isTrue);
+        expect(composition.deviceDirectory.devices.single.id, simulator.id);
+        expect(composition.deviceDirectory.devices.single.isReady, isTrue);
+        expect(composition.deviceDirectory.defaultDeviceId, simulator.id);
+        expect(repository.record?.status, SendQueueStatus.sent);
+        expect(
+          sendGateway.admissions.single?.session,
+          simulator.transportSession,
+        );
+        expect(
+          events.indexOf('admit:${queued.id}'),
+          lessThan(events.indexOf('claim')),
+        );
+        expect(events.indexOf('claim'), lessThan(events.indexOf('send')));
+        expect(events.last, 'release:${queued.id}');
+        expect(await store.readAuthorizedDevices(), [_readyDevice]);
+        expect(await store.readDefaultDeviceId(), _readyDevice.id);
+        await mode.close();
+        await acknowledgements.close();
+      },
+    );
+
     for (final platform in [
       BackgroundSendPlatform.android,
       BackgroundSendPlatform.ios,
@@ -362,6 +442,7 @@ class _CountingSendGateway implements GarminSendGateway {
   Future<GarminSendResult> sendMessage({
     required GarminDeviceId deviceId,
     required MessageEnvelope message,
+    GarminTransportAdmission? admission,
   }) async {
     callCount += 1;
     return const GarminSendResult(
@@ -466,13 +547,16 @@ class _AcceptingSendGateway implements GarminSendGateway {
   final DateTime now;
   final List<String>? events;
   var callCount = 0;
+  final List<GarminTransportAdmission?> admissions = [];
 
   @override
   Future<GarminSendResult> sendMessage({
     required GarminDeviceId deviceId,
     required MessageEnvelope message,
+    GarminTransportAdmission? admission,
   }) async {
     callCount += 1;
+    admissions.add(admission);
     events?.add('send');
     scheduleMicrotask(() {
       acknowledgements.add(
@@ -537,6 +621,7 @@ class _SingleRecordRepository implements SendQueueRepository {
     String messageId,
     DateTime now, {
     bool ignoreSchedule = false,
+    DateTime? acknowledgementDeadline,
   }) async {
     events?.add('claim');
     final current = record;
@@ -550,6 +635,7 @@ class _SingleRecordRepository implements SendQueueRepository {
       status: SendQueueStatus.sending,
       updatedAt: now,
       attemptCount: current.attemptCount + 1,
+      acknowledgementDeadline: acknowledgementDeadline,
       clearNextAttemptAt: true,
     );
     return record;
@@ -559,9 +645,16 @@ class _SingleRecordRepository implements SendQueueRepository {
   Future<SendQueueRecord> saveTransition(
     SendQueueRecord next, {
     required Set<SendQueueStatus> expectedStatuses,
+    SendQueueRecord? expectedRecord,
   }) async {
     final current = record;
-    if (current == null || !expectedStatuses.contains(current.status)) {
+    if (current == null ||
+        !expectedStatuses.contains(current.status) ||
+        (expectedRecord != null &&
+            (current.attemptCount != expectedRecord.attemptCount ||
+                current.updatedAt != expectedRecord.updatedAt ||
+                current.acknowledgementDeadline !=
+                    expectedRecord.acknowledgementDeadline))) {
       throw const QueueStorageException(
         QueueStorageErrorCode.invalidTransition,
         'Invalid.',

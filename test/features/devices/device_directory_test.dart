@@ -5,8 +5,12 @@ import 'package:wristlink_flutter/features/devices/data/in_memory_device_setting
 import 'package:wristlink_flutter/features/devices/data/local_device_directory.dart';
 import 'package:wristlink_flutter/features/devices/domain/device_directory.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/devices/test_fixtures/device_fixtures.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_device_discovery_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
+
+import '../../support/device_directory_fakes.dart';
 
 void main() {
   group('LocalDeviceDirectory', () {
@@ -22,12 +26,19 @@ void main() {
               fixtureOfflineDevice,
             ],
           ),
+          discoveryGateway: const FixedDeviceDiscoveryGateway([
+            fixtureReadyDevice,
+            fixtureSetupDevice,
+            fixtureOfflineDevice,
+          ]),
         );
 
         await directory.load();
 
         expect(directory.devices, hasLength(3));
         expect(directory.defaultDeviceId, fixtureReadyDevice.id);
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        await directory.hydrateTransport();
         expect(directory.resolveSendTarget(), isA<SendTargetReady>());
       },
     );
@@ -207,7 +218,7 @@ void main() {
       );
       await Future<void>.delayed(Duration.zero);
 
-      expect(directory.devices.single.reachability, DeviceReachability.offline);
+      expect(directory.devices.single.reachability, DeviceReachability.unknown);
 
       await gateway.close();
       directory.dispose();
@@ -317,7 +328,330 @@ void main() {
         );
       },
     );
+
+    test(
+      'restores persisted tethered selection before hydration, preserves physical storage and projects the simulator',
+      () async {
+        final mode = FakeTransportModeGateway(
+          _state(GarminConnectionMode.tethered, 0),
+        );
+        final discovery = _ModeDiscoveryGateway(mode);
+        final store = InMemoryDeviceSettingsStore(
+          defaultDeviceId: fixtureReadyDevice.id,
+          authorizedDevices: const [fixtureReadyDevice, fixtureSetupDevice],
+        );
+        final directory = LocalDeviceDirectory(
+          store: store,
+          discoveryGateway: discovery,
+          transportModeGateway: mode,
+        );
+        addTearDown(() async {
+          directory.dispose();
+          await mode.close();
+          await discovery.close();
+        });
+
+        await directory.load();
+        expect(directory.transportMode, GarminConnectionMode.tethered);
+        expect(directory.devices, isEmpty);
+        expect(directory.defaultDeviceId, isNull);
+        expect(
+          directory.emptyReason,
+          DeviceDirectoryEmptyReason.simulatorUnavailable,
+        );
+        expect(discovery.hydrationCalls, 0);
+
+        expect(await directory.hydrateTransport(), isA<DeviceRefreshSuccess>());
+        expect(directory.devices.single.id, _simulatorId);
+        expect(directory.devices.single.isDefault, isTrue);
+        expect(directory.defaultDeviceId, _simulatorId);
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+        expect(discovery.hydrationModes, [GarminConnectionMode.tethered]);
+        await directory.setDefaultDevice(_simulatorId);
+        await directory.setDefaultDevice(fixtureSetupDevice.id);
+        expect(await store.readDefaultDeviceId(), fixtureReadyDevice.id);
+        expect(await store.readAuthorizedDevices(), [
+          fixtureReadyDevice,
+          fixtureSetupDevice,
+        ]);
+      },
+    );
+
+    test(
+      'switches immediately in both directions and ignores old-session responses and callbacks',
+      () async {
+        final mode = FakeTransportModeGateway(
+          _state(GarminConnectionMode.wireless, 0),
+        );
+        final discovery = _ModeDiscoveryGateway(mode);
+        final store = InMemoryDeviceSettingsStore(
+          defaultDeviceId: fixtureReadyDevice.id,
+          authorizedDevices: const [fixtureReadyDevice],
+        );
+        final directory = LocalDeviceDirectory(
+          store: store,
+          discoveryGateway: discovery,
+          transportModeGateway: mode,
+        );
+        addTearDown(() async {
+          directory.dispose();
+          await mode.close();
+          await discovery.close();
+        });
+        await directory.load();
+        await directory.hydrateTransport();
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+
+        final delayedRefresh = Completer<List<GarminDevice>>();
+        discovery.nextDiscovery = delayedRefresh.future;
+        final refresh = directory.refreshDevices();
+        await pumpEventQueue();
+
+        mode.emit(
+          _state(GarminConnectionMode.wireless, 0, transitioning: true),
+        );
+        expect(directory.isTransportTransitioning, isTrue);
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        discovery.emit(_physicalDevice(0));
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+
+        mode.emit(
+          _state(GarminConnectionMode.tethered, 1, transitioning: true),
+        );
+        mode.emit(_state(GarminConnectionMode.tethered, 1));
+        expect(directory.transportMode, GarminConnectionMode.tethered);
+        delayedRefresh.complete([_physicalDevice(0)]);
+        expect(await refresh, isA<DeviceRefreshFailure>());
+        expect(discovery.discoveryCalls, 1);
+        await pumpEventQueue();
+        expect(directory.defaultDeviceId, _simulatorId);
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+
+        discovery.emit(_simulator(1, ready: false));
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        discovery.emit(_simulator(0));
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        discovery.emit(_physicalDevice(0));
+        expect(directory.devices.single.id, _simulatorId);
+        discovery.emit(_simulator(1));
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+
+        discovery.nextDiscovery = Future.value([_simulator(1, ready: false)]);
+        expect(await directory.refreshDevices(), isA<DeviceRefreshSuccess>());
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        expect(await store.readAuthorizedDevices(), [fixtureReadyDevice]);
+
+        mode.emit(
+          _state(GarminConnectionMode.tethered, 1, transitioning: true),
+        );
+        mode.emit(_state(GarminConnectionMode.wireless, 2));
+        expect(directory.defaultDeviceId, fixtureReadyDevice.id);
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        await pumpEventQueue();
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+        discovery.emit(_simulator(1));
+        expect(directory.devices.single.id, fixtureReadyDevice.id);
+        expect(directory.devices.single.transportSession, (
+          mode: GarminConnectionMode.wireless,
+          generation: 2,
+        ));
+        expect(await store.readDefaultDeviceId(), fixtureReadyDevice.id);
+      },
+    );
+
+    test(
+      'retains mode selection after initialization failure and recovers via refresh',
+      () async {
+        final mode = FakeTransportModeGateway(
+          _state(GarminConnectionMode.tethered, 4),
+        );
+        final discovery = _ModeDiscoveryGateway(mode);
+        final directory = LocalDeviceDirectory(
+          store: InMemoryDeviceSettingsStore(),
+          discoveryGateway: discovery,
+          transportModeGateway: mode,
+        );
+        addTearDown(() async {
+          directory.dispose();
+          await mode.close();
+          await discovery.close();
+        });
+        await directory.load();
+        await directory.hydrateTransport();
+        mode.emit(
+          _state(GarminConnectionMode.tethered, 4, transitioning: true),
+        );
+        mode.emit(
+          GarminTransportState(
+            session: (mode: GarminConnectionMode.tethered, generation: 5),
+            isTransitioning: false,
+            error: const GarminTransportError(
+              GarminTransportErrorCode.sdkUnavailable,
+              'Simulator failed.',
+            ),
+          ),
+        );
+        expect(directory.transportMode, GarminConnectionMode.tethered);
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+        expect(
+          directory.lastRefreshError?.code,
+          GarminDiscoveryErrorCode.sdkUnavailable,
+        );
+        await pumpEventQueue();
+        expect(discovery.hydrationCalls, 1);
+        expect(await directory.refreshDevices(), isA<DeviceRefreshSuccess>());
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+        expect(directory.lastRefreshError, isNull);
+      },
+    );
+
+    test(
+      'retries a same-session superseded hydration once and exposes exhausted queries',
+      () async {
+        final mode = FakeTransportModeGateway(
+          _state(GarminConnectionMode.tethered, 0),
+        );
+        final discovery = _ModeDiscoveryGateway(mode)..supersededHydrations = 1;
+        final directory = LocalDeviceDirectory(
+          store: InMemoryDeviceSettingsStore(),
+          discoveryGateway: discovery,
+          transportModeGateway: mode,
+        );
+        addTearDown(() async {
+          directory.dispose();
+          await mode.close();
+          await discovery.close();
+        });
+        await directory.load();
+        expect(await directory.hydrateTransport(), isA<DeviceRefreshSuccess>());
+        expect(discovery.hydrationCalls, 2);
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+
+        discovery.supersededHydrations = 2;
+        expect(
+          await directory.hydrateTransport(),
+          isA<DeviceRefreshFailure>().having(
+            (result) => result.error.code,
+            'code',
+            GarminDiscoveryErrorCode.querySuperseded,
+          ),
+        );
+        expect(discovery.hydrationCalls, 4);
+        expect(directory.resolveSendTarget(), isA<SendTargetUnavailable>());
+      },
+    );
+
+    test(
+      'does not retry a native query superseded by a retired session',
+      () async {
+        final mode = FakeTransportModeGateway(
+          _state(GarminConnectionMode.wireless, 0),
+        );
+        final discovery = _ModeDiscoveryGateway(mode);
+        final delayedRefresh = Completer<List<GarminDevice>>();
+        discovery.nextDiscovery = delayedRefresh.future;
+        final directory = LocalDeviceDirectory(
+          store: InMemoryDeviceSettingsStore(),
+          discoveryGateway: discovery,
+          transportModeGateway: mode,
+        );
+        addTearDown(() async {
+          directory.dispose();
+          await mode.close();
+          await discovery.close();
+        });
+        await directory.load();
+        final refresh = directory.refreshDevices();
+        await pumpEventQueue();
+        mode.emit(
+          _state(GarminConnectionMode.wireless, 0, transitioning: true),
+        );
+        mode.emit(_state(GarminConnectionMode.tethered, 1));
+        delayedRefresh.completeError(
+          const GarminDiscoveryError(
+            GarminDiscoveryErrorCode.querySuperseded,
+            'Query superseded.',
+          ),
+        );
+        expect(await refresh, isA<DeviceRefreshFailure>());
+        await pumpEventQueue();
+        expect(discovery.discoveryCalls, 1);
+        expect(directory.defaultDeviceId, _simulatorId);
+        expect(directory.resolveSendTarget(), isA<SendTargetReady>());
+      },
+    );
   });
+}
+
+const _simulatorId = GarminDeviceId('tethered:12345');
+
+GarminTransportState _state(
+  GarminConnectionMode mode,
+  int generation, {
+  bool transitioning = false,
+}) => GarminTransportState(
+  session: (mode: mode, generation: generation),
+  isTransitioning: transitioning,
+);
+
+GarminDevice _physicalDevice(int generation) =>
+    fixtureReadyDevice.copyWith(sessionGeneration: generation);
+
+GarminDevice _simulator(int generation, {bool ready = true}) => GarminDevice(
+  id: _simulatorId,
+  name: 'Simulator',
+  reachability: ready
+      ? DeviceReachability.reachable
+      : DeviceReachability.offline,
+  companionInstallState: CompanionInstallState.unknown,
+  transportMode: GarminConnectionMode.tethered,
+  sessionGeneration: generation,
+  transportEndpointReady: ready,
+);
+
+class _ModeDiscoveryGateway implements GarminDeviceDiscoveryGateway {
+  _ModeDiscoveryGateway(this.mode);
+  final FakeTransportModeGateway mode;
+  final _updates = StreamController<GarminDevice>.broadcast(sync: true);
+  final hydrationModes = <GarminConnectionMode>[];
+  int get hydrationCalls => hydrationModes.length;
+  Future<List<GarminDevice>>? nextDiscovery;
+  int discoveryCalls = 0;
+  int supersededHydrations = 0;
+
+  @override
+  Stream<GarminDevice> get deviceUpdates => _updates.stream;
+
+  @override
+  Future<List<GarminDevice>> discoverDevices() async {
+    discoveryCalls++;
+    final pending = nextDiscovery;
+    nextDiscovery = null;
+    return pending ?? Future.value(_currentDevices());
+  }
+
+  @override
+  Future<List<GarminDevice>> hydrateTransport(
+    List<GarminDevice> authorizedDevices,
+  ) async {
+    hydrationModes.add(mode.state.session.mode);
+    if (supersededHydrations > 0) {
+      supersededHydrations--;
+      throw const GarminDiscoveryError(
+        GarminDiscoveryErrorCode.querySuperseded,
+        'Query superseded.',
+      );
+    }
+    return _currentDevices();
+  }
+
+  List<GarminDevice> _currentDevices() =>
+      mode.state.session.mode == GarminConnectionMode.tethered
+      ? [_simulator(mode.state.session.generation)]
+      : [_physicalDevice(mode.state.session.generation)];
+
+  void emit(GarminDevice device) => _updates.add(device);
+  Future<void> close() => _updates.close();
 }
 
 class _ControllableHydrationGateway implements GarminDeviceDiscoveryGateway {

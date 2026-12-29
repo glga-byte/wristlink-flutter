@@ -27,6 +27,21 @@
         "reachability": "reachable",
         "companionInstallState": "installed"
       }
+    },
+    {
+      "platform": "android-tethered",
+      "rawDeviceId": "12345",
+      "canonicalDeviceId": "tethered:12345",
+      "discoveryPayload": {
+        "id": "12345",
+        "name": "Simulator",
+        "unitId": "12345",
+        "transportMode": "tethered",
+        "sessionGeneration": 4,
+        "transportEndpointReady": true,
+        "reachability": "reachable",
+        "companionInstallState": "unknown"
+      }
     }
   ]
 }

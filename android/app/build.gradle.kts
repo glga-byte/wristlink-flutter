@@ -52,6 +52,10 @@ android {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -77,6 +81,7 @@ android {
         create("dev") {
             dimension = "environment"
             applicationIdSuffix = ".dev"
+            buildConfigField("boolean", "GARMIN_TETHERED_ENABLED", "true")
             manifestPlaceholders[WRISTLINK_CONNECT_IQ_APP_UUID] =
                 wristLinkFlavorConfigValue(WRISTLINK_DEV_CONNECT_IQ_APP_UUID)
             manifestPlaceholders[WRISTLINK_GOOGLE_MAPS_API_KEY] =
@@ -84,6 +89,7 @@ android {
         }
         create("prod") {
             dimension = "environment"
+            buildConfigField("boolean", "GARMIN_TETHERED_ENABLED", "false")
             manifestPlaceholders[WRISTLINK_CONNECT_IQ_APP_UUID] =
                 wristLinkFlavorConfigValue(WRISTLINK_PROD_CONNECT_IQ_APP_UUID)
             manifestPlaceholders[WRISTLINK_GOOGLE_MAPS_API_KEY] =

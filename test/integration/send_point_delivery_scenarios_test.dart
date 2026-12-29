@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -10,10 +11,12 @@ import 'package:wristlink_flutter/app/wristlink_app_composition.dart';
 import 'package:wristlink_flutter/features/devices/data/in_memory_device_settings_store.dart';
 import 'package:wristlink_flutter/features/devices/data/local_device_directory.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/devices/test_fixtures/device_fixtures.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_acknowledgement_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_device_discovery_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_send_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import 'package:wristlink_flutter/features/payloads/message_contract.dart';
 import 'package:wristlink_flutter/features/send_point/application/point_envelope_factory.dart';
 import 'package:wristlink_flutter/features/send_point/data/point_draft_parser.dart';
@@ -29,6 +32,7 @@ import 'package:wristlink_flutter/features/send_queue/domain/send_queue_record.d
 import 'package:wristlink_flutter/features/send_queue/presentation/send_queue_controller.dart';
 
 import '../support/send_point_ui_fakes.dart';
+import '../support/device_directory_fakes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -167,8 +171,12 @@ void main() {
           defaultDeviceId: fixtureReadyDevice.id,
           authorizedDevices: const [fixtureReadyDevice],
         ),
+        discoveryGateway: const FixedDeviceDiscoveryGateway([
+          fixtureReadyDevice,
+        ]),
       );
       await readyDirectory.load();
+      await readyDirectory.hydrateTransport();
       final restoredService = _deliveryService(
         repository: restoredRepository,
         directory: readyDirectory,
@@ -194,6 +202,248 @@ void main() {
       await acknowledgements.close();
     },
   );
+  for (final outcome in <WatchAcknowledgementStatus?>[
+    WatchAcknowledgementStatus.accepted,
+    WatchAcknowledgementStatus.rejected,
+    null,
+  ]) {
+    test(
+      'restored tethered point uses admitted native send and ${outcome?.wireName ?? 'timeout'} outcome',
+      () async {
+        var now = DateTime.utc(2026, 8, 20, 12);
+        final temporaryDirectory = await Directory.systemTemp.createTemp(
+          'wristlink-simulator-e2e-',
+        );
+        addTearDown(() => temporaryDirectory.delete(recursive: true));
+        final databasePath = path.join(temporaryDirectory.path, 'queue.db');
+        final firstRepository = SqliteSendQueueRepository(
+          path: databasePath,
+          databaseFactory: databaseFactoryFfi,
+        );
+        await firstRepository.initialize();
+        const simulatorId = GarminDeviceId('tethered:12345');
+        const physical = GarminDevice(
+          id: GarminDeviceId('physical:12345'),
+          name: 'Physical watch',
+          reachability: DeviceReachability.offline,
+          companionInstallState: CompanionInstallState.installed,
+        );
+        final envelope =
+            PointEnvelopeFactory(idFactory: (_) => _offlineMessageId).create(
+              draft: const PointDraft(
+                latitude: 12.34567,
+                longitude: -45.67891,
+                label: 'Simulator trailhead',
+                source: PointDraftSource.manualMap,
+              ),
+              intent: PointIntent.navigate,
+              editedLabel: 'Simulator trailhead',
+              createdAt: now,
+            );
+        final queued = SendQueueRecord.pending(
+          message: envelope,
+          createdAt: now,
+          deviceId: simulatorId,
+        );
+        final inactive = SendQueueRecord.pending(
+          message: MessageEnvelope(
+            id: _messageId(PointIntent.navigate),
+            kind: envelope.kind,
+            createdAt: now,
+            payload: envelope.payload,
+          ),
+          createdAt: now,
+          deviceId: physical.id,
+        );
+        await firstRepository.enqueue(queued);
+        await firstRepository.enqueue(inactive);
+        await firstRepository.close();
+        final repository = SqliteSendQueueRepository(
+          path: databasePath,
+          databaseFactory: databaseFactoryFfi,
+        );
+        await repository.initialize();
+        expect(
+          (await repository.findById(queued.id))!.toJson(),
+          queued.toJson(),
+        );
+        const discoveryChannel = MethodChannel(
+          'wristlink/test/restore_devices',
+        );
+        const discoveryEvents = EventChannel(
+          'wristlink/test/restore_device_events',
+        );
+        const modeChannel = MethodChannel('wristlink/test/restore_transport');
+        const modeEvents = EventChannel(
+          'wristlink/test/restore_transport_events',
+        );
+        const sendChannel = MethodChannel('wristlink/test/restore_send');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        for (final channel in [
+          MethodChannel(discoveryEvents.name),
+          MethodChannel(modeEvents.name),
+        ]) {
+          messenger.setMockMethodCallHandler(channel, (_) async => null);
+          addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        }
+        for (final channel in [discoveryChannel, modeChannel, sendChannel]) {
+          addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        }
+        messenger.setMockMethodCallHandler(discoveryChannel, (call) async {
+          expect(call.method, 'hydrateTransport');
+          return [
+            {
+              'id': '12345',
+              'name': 'Simulator',
+              'reachability': 'reachable',
+              'companionInstallState': 'unknown',
+              'transportMode': 'tethered',
+              'sessionGeneration': 7,
+              'transportEndpointReady': true,
+            },
+          ];
+        });
+        final events = <String>[];
+        final expectedStatus = outcome == WatchAcknowledgementStatus.accepted
+            ? SendQueueStatus.sent
+            : SendQueueStatus.failed;
+        messenger.setMockMethodCallHandler(modeChannel, (call) async {
+          if (call.method == 'getState') {
+            return {
+              'transportMode': 'tethered',
+              'sessionGeneration': 7,
+              'isTransitioning': false,
+            };
+          }
+          events.add(call.method);
+          final args = call.arguments as Map;
+          expect(args['transportMode'], 'tethered');
+          expect(args['sessionGeneration'], 7);
+          switch (call.method) {
+            case 'acquireAdmission':
+              expect(args['deviceId'], '12345');
+              expect(args['messageId'], queued.id);
+              expect(
+                (await repository.findById(queued.id))!.status,
+                SendQueueStatus.pending,
+              );
+              return 'lease-7';
+            case 'updateAdmissionDeadline':
+              expect(args['token'], 'lease-7');
+              return true;
+            case 'releaseAdmission':
+              expect(args['token'], 'lease-7');
+              expect(
+                (await repository.findById(queued.id))!.status,
+                expectedStatus,
+              );
+              return true;
+            default:
+              throw TestFailure('Unexpected mode call ${call.method}');
+          }
+        });
+        final rawAcknowledgements = StreamController<Object?>();
+        messenger.setMockMethodCallHandler(sendChannel, (call) async {
+          events.add('send');
+          expect(call.method, 'sendMessage');
+          expect(call.arguments, {
+            'deviceId': '12345',
+            'message': envelope.toJson(),
+            'transportMode': 'tethered',
+            'sessionGeneration': 7,
+            'admissionToken': 'lease-7',
+            'messageId': queued.id,
+          });
+          expect(
+            (await repository.findById(queued.id))!.status,
+            SendQueueStatus.sending,
+          );
+          if (outcome != null) {
+            rawAcknowledgements.add(
+              WatchAcknowledgement(
+                id: _acknowledgementId,
+                ackFor: queued.id,
+                status: outcome,
+                receivedAt: now,
+                reason: outcome == WatchAcknowledgementStatus.rejected
+                    ? 'Point rejected by watch.'
+                    : null,
+              ).toJson(),
+            );
+          }
+          return null;
+        });
+        final modeGateway = MethodChannelGarminTransportModeGateway(
+          channel: modeChannel,
+          eventChannel: modeEvents,
+        );
+        final directory = LocalDeviceDirectory(
+          store: InMemoryDeviceSettingsStore(
+            defaultDeviceId: physical.id,
+            authorizedDevices: const [physical],
+          ),
+          discoveryGateway: MethodChannelGarminDeviceDiscoveryGateway(
+            channel: discoveryChannel,
+            eventChannel: discoveryEvents,
+          ),
+          transportModeGateway: modeGateway,
+        );
+        await directory.load();
+        await directory.hydrateTransport();
+        expect(directory.transportMode, GarminConnectionMode.tethered);
+        expect(directory.defaultDeviceId, simulatorId);
+        final coordinator = SendQueueDeliveryCoordinator(
+          repository: repository,
+          deviceDirectory: directory,
+          sendGateway: MethodChannelGarminSendGateway(
+            channel: sendChannel,
+            platform: TargetPlatform.android,
+            flavor: 'dev',
+          ),
+          acknowledgementGateway: StreamGarminAcknowledgementGateway(
+            rawAcknowledgements.stream,
+          ),
+          transportModeGateway: modeGateway,
+          clock: () => now,
+          delay: outcome == null
+              ? (duration) async {
+                  now = now.add(duration);
+                }
+              : (_) => Completer<void>().future,
+        );
+        await coordinator.start();
+        await coordinator.requestDrain(QueueDrainTrigger.startup);
+        final restored = (await repository.findById(queued.id))!;
+        expect(restored.id, queued.id);
+        expect(restored.deviceId, simulatorId);
+        expect(restored.message.toJson(), envelope.toJson());
+        expect(restored.status, expectedStatus);
+        expect(restored.attemptCount, 1);
+        expect(restored.failure?.code, switch (outcome) {
+          WatchAcknowledgementStatus.accepted => null,
+          WatchAcknowledgementStatus.rejected => SendQueueFailureCode.rejected,
+          _ => SendQueueFailureCode.acknowledgementTimeout,
+        });
+        expect(
+          (await repository.findById(inactive.id))!.status,
+          SendQueueStatus.pending,
+        );
+        expect((await repository.findById(inactive.id))!.deviceId, physical.id);
+        expect((await repository.findById(inactive.id))!.attemptCount, 0);
+        expect(events, [
+          'acquireAdmission',
+          'send',
+          'updateAdmissionDeadline',
+          'releaseAdmission',
+        ]);
+        await coordinator.dispose();
+        directory.dispose();
+        await rawAcknowledgements.close();
+        await repository.close();
+      },
+    );
+  }
 }
 
 SendQueueDeliveryService _deliveryService({
@@ -327,6 +577,7 @@ class _AcceptingSendGateway implements GarminSendGateway {
   Future<GarminSendResult> sendMessage({
     required GarminDeviceId deviceId,
     required MessageEnvelope message,
+    GarminTransportAdmission? admission,
   }) async {
     messages.add(message);
     scheduleMicrotask(() {
@@ -353,6 +604,7 @@ class _RecordingSendGateway implements GarminSendGateway {
   Future<GarminSendResult> sendMessage({
     required GarminDeviceId deviceId,
     required MessageEnvelope message,
+    GarminTransportAdmission? admission,
   }) async {
     messages.add(message);
     return const GarminSendResult(

@@ -36,16 +36,18 @@ test/                  # Unit/widget tests
 integration_test/      # Integration scenarios when needed
 ```
 
-## Best Practices
+## Agent Guidance
 
 - Keep business logic in Dart; use native Android/iOS code only for Garmin SDK adapters, platform callbacks, and platform background services.
 - Wrap Platform Channels in a typed Dart API; do not call channels directly from UI code.
 - Device-aware UI must use shared device models and services; do not keep separate screen-local device state for Devices, Default Watch, Share Confirm, or send readiness.
 - Model Garmin devices, default-watch selection, companion install state, and reachability in shared Dart domain types with explicit mapping from native SDK and storage payloads.
 - Device-aware Flutter screens must consume `DeviceDirectory` and presentation mappers under `lib/features/devices/`.
-- Emulator device logic is intentionally absent. The Developer Tools settings surface is currently presentational only and must not create devices, persist emulator settings, override discovery, change the default watch, or affect send readiness until a future change reintroduces emulator behavior from scratch.
+- Android `dev` alone exposes Developer Tools and accepts tethered transport requests. The Connect IQ Simulator switch uses the typed Garmin transport mode gateway to switch immediately between wireless and tethered. Native settings default to wireless and persist the selected mode for foreground and headless engines. Tethered initialization uses ADB without a Garmin Connect preflight.
+- The shared device directory selects the SDK-discovered simulator automatically in tethered mode and preserves the persisted physical authorized-device cache and default watch. Returning to wireless restores the physical selection and refreshes its readiness. Derive simulator readiness from the current connected SDK session, configured app endpoint, and acknowledgement registration. Keep simulator install status unknown and clear transport readiness during transitions.
 - Default watch and latest authorized devices use explicit platform `DeviceSettingsStore` providers: Android/iOS persist through the required `wristlink/device_settings` Platform Channel, web persists through the web-backed store, and unsupported platforms must surface unsupported storage instead of silently falling back to volatile memory. Keep native/web storage as simple key/value persistence and JSON mapping in Dart.
 - Keep physical Garmin ids canonical as `physical:<raw-native-id>` in Dart domain state, device settings, and queue records. The typed Dart Garmin gateway must validate and remove exactly one `physical:` prefix before sending the raw Android numeric id or iOS UUID over native transport channels; native Garmin caches remain keyed by the raw SDK id. Cover discovery-to-send round trips for both platform id formats.
+- Use `tethered:<raw-native-id>` for Android DEV simulator ids in Dart device state and durable queue records. The typed gateway validates the canonical id and passes its raw numeric id and explicit transport mode to the native adapter. Validate the active mode and session before native SDK lookup, including when a physical watch and simulator share a raw id. Cover the tethered discovery-to-send round trip alongside both physical formats.
 - Connect IQ companion app UUIDs are flavor-owned in `config/wristlink-flavors.xcconfig`. Android must read that file and expose the selected value as manifest metadata `com.wristlink.CONNECT_IQ_APP_ID`; iOS flavor xcconfigs must map it to `WristLinkConnectIQAppUUID`. Do not duplicate UUID literals in native/platform files or add placeholder special handling.
 - Keep `dev` and `prod` installable side by side. Android ids are `com.wristlink.wristlink_flutter.dev` and `com.wristlink.wristlink_flutter`; iOS bundle ids are `com.wristlink.wristlinkFlutter.dev` and `com.wristlink.wristlinkFlutter`; iOS callback schemes are `wristlink-ciq-dev` and `wristlink-ciq`.
 - Share ingress is transport-only on native platforms: persist bounded raw text/URL records before notifying Flutter, expose pending/live records through the typed shared-content channels, and delete them only after Dart acknowledgement while suppressing recent OS redelivery. Coordinate parsing, short-link resolution, and point-flow ownership remain in Dart.
@@ -64,7 +66,8 @@ integration_test/      # Integration scenarios when needed
 - UI should follow each platform's native design guidelines: Material Design on Android and iOS-native patterns, controls, navigation, and motion on iOS.
 - Do not mix UI models, storage models, and channel payloads without explicit mapping logic.
 - Use WorkManager for background sending only through a dedicated bridge/service layer.
-- Keep queue delivery orchestration in Dart through the shared delivery coordinator: resolve the record's stored physical target before a message-specific atomic claim, route every foreground/background trigger through the mutually exclusive drain, and persist transport plus acknowledgement outcomes before publishing them.
+- Keep queue delivery orchestration in Dart through the shared delivery coordinator. Resolve the record's stored target before a message-specific atomic claim, route every foreground/background trigger through the mutually exclusive drain, and persist transport and acknowledgement outcomes before publishing them.
+- In Android DEV, resolve the stored target and acquire session- and engine-scoped native admission before claiming its queue record. Transport changes close admission across engines and keep the retiring session available for its admitted outcomes until they settle or reach bounded recovery. Native owns the SDK session, admission, and raw acknowledgement events. Dart owns durable claims, acknowledgement validation, and retry decisions. Inactive-mode records stay pending with their original target and message id.
 - Persist queue records transactionally in SQLite with a unique message id. Pending claims and guarded transitions must be atomic across foreground/background isolates, and `pending`, `sending`, `sent`, and `failed` remain the only stored statuses; **queued** is a UI label for an offline pending record, not another durable state.
 - Quarantine malformed or corrupted SQLite queue rows so their data is never sent, preserve and expose unaffected rows, and surface a persistent diagnosable storage issue through the controller/UI with explicit recovery or removal. Never silently omit corruption from user-visible queue health.
 - Treat a restored `sending` record whose acknowledgement recovery deadline expires as unknown delivery. It must become terminal and require explicit retry with the same message id; never automatically risk a duplicate point command.
@@ -84,6 +87,7 @@ integration_test/      # Integration scenarios when needed
   failures, including too-large app-message payloads, to typed Dart domain
   errors. Do not add payload business rules in native bridge code.
 - When a feature introduces durable project knowledge, architecture rules, platform constraints, verification steps, or conventions that future agents must follow, update `AGENTS.md` as part of the same change.
+- When implementation or verification changes the planned sequencing, test scope, or required follow-up work, update the active OpenSpec change's `tasks.md` in the same change so the next step is explicit; do not rely on handoff notes alone.
 - When Paper design files are updated, update the corresponding PNG snapshots
   in `docs/design/paper/` in the same change so design reviews stay in sync.
 
@@ -102,14 +106,33 @@ dart run tool/android_gradle.dart testDevDebugUnitTest testProdDebugUnitTest
 
 Run these checks before handing off changes:
 
-Before running connected Android tests, check `adb devices`. If no emulator or
-physical device is connected, ask the user to start one. Do not launch an
-emulator automatically.
+- For Android DEV transport changes, exercise both switch directions, restart persistence, and production gating on an existing emulator. Verify tethered readiness, point receipt in the Connect IQ simulator, and a matching watch acknowledgement persisted as sent. Exercise disconnect, queued recovery, and switching during an active send with inactive-mode targets preserved. Collect runtime logs and record observed results and any blocked steps in the active OpenSpec change.
+- When emulator or simulator verification is required, use Computer Use when
+  available to inspect and interact with the running Flutter app. Exercise the
+  touch, text-input, scrolling, navigation, system-back, and platform-specific
+  flows relevant to the change, and inspect the rendered result instead of
+  relying only on a successful build or launch.
+- Keep builds, deployment, automated tests, device discovery, and runtime-log
+  collection on the Flutter, `adb`, `xcrun`, and `xcodebuild` command-line path.
+  If Computer Use is unavailable or virtual-device access is denied, report the
+  visual or input check as not verified and provide the remaining manual steps;
+  do not claim emulator or simulator verification from compilation alone.
 
-Before running iOS tests, check `xcrun simctl list devices available`. If no
-simulator is available, ask the user to install or create one. Do not create or
-boot a simulator automatically. Run the `xcodebuild` command with `ios/` as its
-working directory.
+Before running connected Android tests or Android emulator verification, check
+`adb devices`. If no emulator or physical device is connected, list the
+configured Android emulators and launch a suitable existing emulator
+automatically, then wait for it to finish booting. Do not ask the user to start
+it and do not create a new Android Virtual Device. If no configured emulator can
+be launched, report the affected checks as not verified and provide the manual
+steps required to unblock them.
+
+Before running iOS tests or simulator verification, check
+`xcrun simctl list devices available`, select a suitable existing simulator,
+and boot it automatically when needed. Do not ask the user to boot it, and do
+not install a simulator runtime or create a new simulator. If no suitable
+simulator is available, report the affected checks as not verified and provide
+the manual steps required to unblock them. Run the `xcodebuild` command with
+`ios/` as its working directory.
 
 ```sh
 dart format .

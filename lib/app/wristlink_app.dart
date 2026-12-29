@@ -41,6 +41,7 @@ class _WristLinkAppState extends State<WristLinkApp> {
         deviceSettingsStore:
             widget.deviceSettingsStore ?? supplied.deviceSettingsStore,
         discoveryGateway: widget.discoveryGateway ?? supplied.discoveryGateway,
+        transportModeGateway: supplied.transportModeGateway,
         sharedContentGateway: supplied.sharedContentGateway,
         sharedPointParser: supplied.sharedPointParser,
         sendQueueRepositoryFactory: supplied.sendQueueRepositoryFactory,
@@ -102,6 +103,7 @@ class _WristLinkAppState extends State<WristLinkApp> {
           }
           return WristLinkAppShell(
             deviceDirectory: _composition.deviceDirectory,
+            transportModeGateway: _composition.transportModeGateway,
             queueController: _composition.queueController,
             selectedTab: _selectedTab,
             onManualPoint: _composition.pointFlowCoordinator.startManualPoint,

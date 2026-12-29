@@ -4,8 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wristlink_flutter/features/devices/domain/device_directory.dart';
 import 'package:wristlink_flutter/features/devices/domain/garmin_device.dart';
+import 'package:wristlink_flutter/features/devices/domain/garmin_transport.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_acknowledgement_gateway.dart';
 import 'package:wristlink_flutter/features/garmin_bridge/garmin_send_gateway.dart';
+import 'package:wristlink_flutter/features/garmin_bridge/garmin_transport_mode_gateway.dart';
 import 'package:wristlink_flutter/features/payloads/message_contract.dart';
 import 'package:wristlink_flutter/features/send_queue/application/send_queue_delivery_coordinator.dart';
 import 'package:wristlink_flutter/features/send_queue/application/send_queue_delivery_service.dart';
@@ -442,6 +444,600 @@ void main() {
     );
   });
 
+  group('DEV transport admission', () {
+    for (final acknowledged in [true, false]) {
+      test(
+        'uncertain tethered write ${acknowledged ? 'can be acknowledged' : 'requires explicit retry at expiry'}',
+        () async {
+          var now = DateTime.utc(2026, 8, 20, 12);
+          final deadline = now.add(const Duration(seconds: 30));
+          final target = _sessionDevice(GarminConnectionMode.tethered, 1);
+          final repository = _MemoryQueueRepository();
+          final record = _pointRecord(_id(1), now, deviceId: target.id);
+          await repository.enqueue(record);
+          final mode = _LeaseModeGateway(target.transportSession!, () => now);
+          final acknowledgements = _FakeAcknowledgementGateway();
+          final waiting = Completer<void>();
+          final timeElapsed = Completer<void>();
+          final send = _FakeSendGateway((_, _) async {
+            throw const GarminSendError(
+              GarminSendErrorCode.transportOutcomeUnknown,
+              'The Garmin simulator write may have reached the watch.',
+            );
+          });
+          final coordinator = SendQueueDeliveryCoordinator(
+            repository: repository,
+            deviceDirectory: _FakeDeviceDirectory([target]),
+            sendGateway: send,
+            acknowledgementGateway: acknowledgements,
+            transportModeGateway: mode,
+            clock: () => now,
+            delay: (duration) {
+              expect(now.add(duration), deadline);
+              waiting.complete();
+              return timeElapsed.future;
+            },
+          );
+          await coordinator.start();
+          final drain = coordinator.requestDrain(QueueDrainTrigger.submission);
+          await waiting.future;
+          final sending = (await repository.findById(record.id))!;
+          expect(sending.status, SendQueueStatus.sending);
+          expect(sending.acknowledgementDeadline, deadline);
+          expect(mode.active.values, [deadline]);
+
+          if (acknowledged) {
+            acknowledgements.add(
+              _ack(record.id, WatchAcknowledgementStatus.accepted),
+            );
+          } else {
+            now = deadline;
+            timeElapsed.complete();
+          }
+          await drain;
+          final settled = (await repository.findById(record.id))!;
+          expect(
+            settled.status,
+            acknowledged ? SendQueueStatus.sent : SendQueueStatus.failed,
+          );
+          expect(
+            settled.failure?.code,
+            acknowledged ? null : SendQueueFailureCode.deliveryOutcomeUnknown,
+          );
+          expect(settled.id, record.id);
+          expect(settled.deviceId, record.deviceId);
+          expect(mode.active, isEmpty);
+          await coordinator.requestDrain(QueueDrainTrigger.deviceReadiness);
+          expect(send.callCount, 1);
+          if (!timeElapsed.isCompleted) timeElapsed.complete();
+          await coordinator.dispose();
+          await acknowledgements.close();
+        },
+      );
+    }
+
+    for (final startingMode in GarminConnectionMode.values) {
+      test(
+        'switches from ${startingMode.name} after durable acknowledgement',
+        () async {
+          final now = DateTime.utc(2026, 8, 20, 12);
+          final nextMode = startingMode == GarminConnectionMode.wireless
+              ? GarminConnectionMode.tethered
+              : GarminConnectionMode.wireless;
+          final source = _sessionDevice(startingMode, 10);
+          final destination = _sessionDevice(nextMode, 11);
+          final repository = _MemoryQueueRepository();
+          final mode = _LeaseModeGateway(source.transportSession!, () => now);
+          final directory = _FakeDeviceDirectory([source]);
+          final staleDirectory = _FakeDeviceDirectory([source]);
+          final acknowledgements = _FakeAcknowledgementGateway();
+          final workerAcknowledgements = _FakeAcknowledgementGateway();
+          final sendStarted = Completer<void>();
+          final foregroundSend = _FakeSendGateway((deviceId, message) async {
+            expect(deviceId, source.id);
+            expect(mode.active, hasLength(1));
+            expect(
+              (await repository.findById(message.id))!.status,
+              SendQueueStatus.sending,
+            );
+            sendStarted.complete();
+            return const GarminSendResult(
+              status: GarminSendStatus.deliveredToTransport,
+              requiresAcknowledgement: true,
+            );
+          });
+          mode.onRelease = (admission) async {
+            if (admission.deviceId == source.id) {
+              expect(
+                (await repository.findById(_id(1)))!.status,
+                SendQueueStatus.sent,
+              );
+            }
+          };
+          final workerSend = _FakeSendGateway((deviceId, message) async {
+            expect(deviceId, destination.id);
+            workerAcknowledgements.add(
+              _ack(message.id, WatchAcknowledgementStatus.accepted),
+            );
+            return const GarminSendResult(
+              status: GarminSendStatus.deliveredToTransport,
+              requiresAcknowledgement: true,
+            );
+          });
+          await repository.enqueue(
+            _pointRecord(_id(1), now, deviceId: source.id),
+          );
+          final inactive = _pointRecord(
+            _id(2),
+            now.add(const Duration(seconds: 1)),
+            deviceId: destination.id,
+          );
+          await repository.enqueue(inactive);
+          final foreground = _coordinator(
+            repository: repository,
+            directory: directory,
+            sendGateway: foregroundSend,
+            acknowledgements: acknowledgements,
+            modeGateway: mode,
+            now: () => now,
+          );
+          final worker = _coordinator(
+            repository: repository,
+            directory: staleDirectory,
+            sendGateway: workerSend,
+            acknowledgements: workerAcknowledgements,
+            modeGateway: mode,
+            now: () => now,
+          );
+          await foreground.start();
+          await worker.start();
+          final firstDrain = foreground.requestDrain(
+            QueueDrainTrigger.submission,
+          );
+          await sendStarted.future;
+          await pumpEventQueue();
+          final admission = foregroundSend.admissions.single!;
+          expect(admission.session, source.transportSession);
+          expect(mode.active[admission], now.add(const Duration(seconds: 30)));
+          final switching = mode.setMode(nextMode);
+          expect(mode.state.isTransitioning, isTrue);
+          final laterSource = _pointRecord(_id(3), now, deviceId: source.id);
+          await repository.enqueue(laterSource);
+          await worker.requestDrain(QueueDrainTrigger.background);
+          expect(workerSend.callCount, 0);
+          expect((await repository.findById(laterSource.id))!.attemptCount, 0);
+          expect(
+            (await repository.findById(inactive.id))!.status,
+            SendQueueStatus.pending,
+          );
+          expect(mode.state.isTransitioning, isTrue);
+
+          acknowledgements.add(
+            _ack(_id(1), WatchAcknowledgementStatus.accepted),
+          );
+          await firstDrain;
+          await switching;
+          expect(mode.state.session, destination.transportSession);
+          staleDirectory.replaceDevices([destination]);
+          await worker.requestDrain(QueueDrainTrigger.deviceReadiness);
+          final stored = (await repository.findById(inactive.id))!;
+          expect(stored.id, inactive.id);
+          expect(stored.deviceId, inactive.deviceId);
+          expect(stored.message.toJson(), inactive.message.toJson());
+          expect(stored.status, SendQueueStatus.sent);
+          expect(
+            (await repository.findById(laterSource.id))!.status,
+            SendQueueStatus.pending,
+          );
+          expect(
+            workerSend.admissions.single!.session,
+            destination.transportSession,
+          );
+          expect(mode.active, isEmpty);
+          expect(foregroundSend.callCount, 1);
+          await foreground.dispose();
+          await worker.dispose();
+          await acknowledgements.close();
+          await workerAcknowledgements.close();
+        },
+      );
+    }
+
+    test(
+      'concurrent foreground and worker claims release only the losing token',
+      () async {
+        final now = DateTime.utc(2026, 8, 20, 12);
+        final source = _sessionDevice(GarminConnectionMode.wireless, 1);
+        final repository = _MemoryQueueRepository();
+        await repository.enqueue(
+          _pointRecord(_id(1), now, deviceId: source.id),
+        );
+        final mode = _LeaseModeGateway(source.transportSession!, () => now);
+        final bothAdmitted = Completer<void>();
+        mode.onAcquire = () async {
+          if (mode.active.length == 2) bothAdmitted.complete();
+          await bothAdmitted.future;
+        };
+        final acknowledgement = _FakeAcknowledgementGateway();
+        final sendStarted = Completer<void>();
+        final send = _FakeSendGateway((deviceId, message) async {
+          sendStarted.complete();
+          return const GarminSendResult(
+            status: GarminSendStatus.deliveredToTransport,
+            requiresAcknowledgement: true,
+          );
+        });
+        final first = _coordinator(
+          repository: repository,
+          directory: _FakeDeviceDirectory([source]),
+          sendGateway: send,
+          acknowledgements: acknowledgement,
+          modeGateway: mode,
+          now: () => now,
+        );
+        final second = _coordinator(
+          repository: repository,
+          directory: _FakeDeviceDirectory([source]),
+          sendGateway: send,
+          acknowledgements: acknowledgement,
+          modeGateway: mode,
+          now: () => now,
+        );
+        await first.start();
+        await second.start();
+        final drains = [
+          first.requestDrain(QueueDrainTrigger.foreground),
+          second.requestDrain(QueueDrainTrigger.background),
+        ];
+        await sendStarted.future;
+        await pumpEventQueue();
+        expect(send.callCount, 1);
+        expect(mode.released, hasLength(1));
+        expect(mode.active.keys.single, send.admissions.single);
+        expect(await mode.releaseAdmission(mode.released.single), isFalse);
+        expect(mode.active, hasLength(1));
+        acknowledgement.add(_ack(_id(1), WatchAcknowledgementStatus.accepted));
+        await Future.wait(drains);
+        expect(mode.active, isEmpty);
+        expect(mode.released, hasLength(2));
+        expect((await repository.findById(_id(1)))!.attemptCount, 1);
+        expect(
+          (await repository.findById(_id(1)))!.status,
+          SendQueueStatus.sent,
+        );
+        await first.dispose();
+        await second.dispose();
+        await acknowledgement.close();
+      },
+    );
+
+    test(
+      'a failed claim releases admission without invoking transport',
+      () async {
+        final now = DateTime.utc(2026, 8, 20, 12);
+        final source = _sessionDevice(GarminConnectionMode.wireless, 1);
+        final repository = _MemoryQueueRepository();
+        await repository.enqueue(
+          _pointRecord(_id(1), now, deviceId: source.id),
+        );
+        final mode = _LeaseModeGateway(source.transportSession!, () => now);
+        repository.claimFailure = const QueueStorageException(
+          QueueStorageErrorCode.unavailable,
+          'Claim failed.',
+        );
+        repository.onClaim = () => expect(mode.active, hasLength(1));
+        final send = _FakeSendGateway.success();
+        final acknowledgement = _FakeAcknowledgementGateway();
+        final coordinator = _coordinator(
+          repository: repository,
+          directory: _FakeDeviceDirectory([source]),
+          sendGateway: send,
+          acknowledgements: acknowledgement,
+          modeGateway: mode,
+          now: () => now,
+        );
+        await coordinator.start();
+        await expectLater(
+          coordinator.requestDrain(QueueDrainTrigger.startup),
+          throwsA(isA<QueueStorageException>()),
+        );
+        expect(send.callCount, 0);
+        expect(mode.released, hasLength(1));
+        expect(mode.active, isEmpty);
+        expect(
+          (await repository.findById(_id(1)))!.status,
+          SendQueueStatus.pending,
+        );
+        await coordinator.dispose();
+        await acknowledgement.close();
+      },
+    );
+
+    for (final storageFailure in [false, true]) {
+      test(
+        'retains the recovery lease after ${storageFailure ? 'outcome storage failure' : 'worker budget expiry'}',
+        () async {
+          var now = DateTime.utc(2026, 8, 20, 12);
+          final source = _sessionDevice(GarminConnectionMode.tethered, 1);
+          final destination = _sessionDevice(GarminConnectionMode.wireless, 2);
+          final repository = _MemoryQueueRepository();
+          await repository.enqueue(
+            _pointRecord(_id(1), now, deviceId: source.id),
+          );
+          final mode = _LeaseModeGateway(source.transportSession!, () => now);
+          final send = _FakeSendGateway.success(requiresAcknowledgement: true);
+          final acknowledgements = _FakeAcknowledgementGateway();
+          final workerDeadline = now.add(const Duration(seconds: 5));
+          if (storageFailure) {
+            repository.transitionFailure = const QueueStorageException(
+              QueueStorageErrorCode.unavailable,
+              'Outcome failed to persist.',
+            );
+          }
+          final worker = SendQueueDeliveryCoordinator(
+            repository: repository,
+            deviceDirectory: _FakeDeviceDirectory([source]),
+            sendGateway: send,
+            acknowledgementGateway: acknowledgements,
+            transportModeGateway: mode,
+            clock: () => now,
+            delay: (_) async {
+              now = workerDeadline;
+            },
+          );
+          await worker.start();
+          final drain = worker.requestDrain(
+            QueueDrainTrigger.background,
+            deadline: workerDeadline,
+          );
+          if (storageFailure) {
+            await expectLater(drain, throwsA(isA<QueueStorageException>()));
+          } else {
+            await drain;
+          }
+          await worker.dispose();
+          await acknowledgements.close();
+          expect(send.callCount, 1);
+          expect(mode.released, isEmpty);
+          final abandoned = (await repository.findById(_id(1)))!;
+          final token = send.admissions.single!;
+          expect(abandoned.status, SendQueueStatus.sending);
+          expect(abandoned.acknowledgementDeadline, mode.active[token]);
+          final switching = mode.setMode(GarminConnectionMode.wireless);
+          expect(mode.state.isTransitioning, isTrue);
+          now = abandoned.acknowledgementDeadline!;
+          mode.expire();
+          await switching;
+          repository.transitionFailure = null;
+
+          final next = _pointRecord(_id(2), now, deviceId: destination.id);
+          await repository.enqueue(next);
+          final nextAcknowledgements = _FakeAcknowledgementGateway();
+          final newSend = _FakeSendGateway((deviceId, message) async {
+            expect(deviceId, destination.id);
+            expect(
+              (await repository.findById(abandoned.id))!.failure?.code,
+              SendQueueFailureCode.deliveryOutcomeUnknown,
+            );
+            expect(await mode.releaseAdmission(token), isFalse);
+            expect(mode.active, hasLength(1));
+            nextAcknowledgements.add(
+              _ack(abandoned.id, WatchAcknowledgementStatus.accepted),
+            );
+            nextAcknowledgements.add(
+              _ack(message.id, WatchAcknowledgementStatus.accepted),
+            );
+            return const GarminSendResult(
+              status: GarminSendStatus.deliveredToTransport,
+              requiresAcknowledgement: true,
+            );
+          });
+          final foreground = _coordinator(
+            repository: repository,
+            directory: _FakeDeviceDirectory([destination]),
+            sendGateway: newSend,
+            acknowledgements: nextAcknowledgements,
+            modeGateway: mode,
+            now: () => now,
+          );
+          final diagnostics = <DeliveryDiagnostic>[];
+          final subscription = foreground.diagnostics.listen(diagnostics.add);
+          await foreground.start();
+          await foreground.requestDrain(QueueDrainTrigger.deviceReadiness);
+          await pumpEventQueue();
+          expect(
+            (await repository.findById(abandoned.id))!.status,
+            SendQueueStatus.failed,
+          );
+          expect((await repository.findById(abandoned.id))!.attemptCount, 1);
+          expect(
+            (await repository.findById(next.id))!.status,
+            SendQueueStatus.sent,
+          );
+          expect(
+            diagnostics.any(
+              (item) =>
+                  item.code == DeliveryDiagnosticCode.lateAcknowledgement &&
+                  item.messageId == abandoned.id,
+            ),
+            isTrue,
+          );
+          expect(mode.active, isEmpty);
+          await subscription.cancel();
+          await foreground.dispose();
+          await nextAcknowledgements.close();
+        },
+      );
+    }
+
+    test(
+      'acknowledgement timeout persists failure before releasing admission',
+      () async {
+        var now = DateTime.utc(2026, 8, 20, 12);
+        final source = _sessionDevice(GarminConnectionMode.tethered, 1);
+        final repository = _MemoryQueueRepository();
+        await repository.enqueue(
+          _pointRecord(_id(1), now, deviceId: source.id),
+        );
+        final mode = _LeaseModeGateway(source.transportSession!, () => now);
+        final send = _FakeSendGateway.success(requiresAcknowledgement: true);
+        final acks = _FakeAcknowledgementGateway();
+        mode.onRelease = (_) async {
+          expect(
+            (await repository.findById(_id(1)))!.failure?.code,
+            SendQueueFailureCode.acknowledgementTimeout,
+          );
+        };
+        final coordinator = SendQueueDeliveryCoordinator(
+          repository: repository,
+          deviceDirectory: _FakeDeviceDirectory([source]),
+          sendGateway: send,
+          acknowledgementGateway: acks,
+          transportModeGateway: mode,
+          clock: () => now,
+          delay: (duration) async {
+            now = now.add(duration);
+          },
+        );
+        await coordinator.start();
+        await coordinator.requestDrain(QueueDrainTrigger.startup);
+        expect(
+          (await repository.findById(_id(1)))!.status,
+          SendQueueStatus.failed,
+        );
+        expect(mode.active, isEmpty);
+        expect(send.callCount, 1);
+        await coordinator.dispose();
+        await acks.close();
+      },
+    );
+
+    test(
+      'transport failure releases only after persisting its outcome',
+      () async {
+        final now = DateTime.utc(2026, 8, 20, 12);
+        final source = _sessionDevice(GarminConnectionMode.wireless, 1);
+        final repository = _MemoryQueueRepository();
+        await repository.enqueue(
+          _pointRecord(_id(1), now, deviceId: source.id),
+        );
+        final mode = _LeaseModeGateway(source.transportSession!, () => now);
+        final send = _FakeSendGateway(
+          (_, _) async => throw const GarminSendError(
+            GarminSendErrorCode.deviceUnavailable,
+            'Disconnected.',
+          ),
+        );
+        mode.onRelease = (_) async {
+          final row = (await repository.findById(_id(1)))!;
+          expect(row.status, SendQueueStatus.pending);
+          expect(row.failure?.code, SendQueueFailureCode.deviceDisconnected);
+        };
+        final acks = _FakeAcknowledgementGateway();
+        final coordinator = _coordinator(
+          repository: repository,
+          directory: _FakeDeviceDirectory([source]),
+          sendGateway: send,
+          acknowledgements: acks,
+          modeGateway: mode,
+          now: () => now,
+        );
+        await coordinator.start();
+        await coordinator.requestDrain(QueueDrainTrigger.startup);
+        expect(send.callCount, 1);
+        expect(mode.released, hasLength(1));
+        expect(mode.active, isEmpty);
+        await coordinator.dispose();
+        await acks.close();
+      },
+    );
+
+    test(
+      'successful transport extends its lease and durable acknowledgement deadline together',
+      () async {
+        var now = DateTime.utc(2026, 8, 20, 12);
+        final originalDeadline = now.add(const Duration(seconds: 30));
+        final source = _sessionDevice(GarminConnectionMode.tethered, 5);
+        final repository = _MemoryQueueRepository();
+        await repository.enqueue(
+          _pointRecord(_id(1), now, deviceId: source.id),
+        );
+        final mode = _LeaseModeGateway(source.transportSession!, () => now);
+        final acks = _FakeAcknowledgementGateway();
+        final sendStarted = Completer<void>();
+        final send = _FakeSendGateway((_, message) async {
+          expect(mode.active.values.single, originalDeadline);
+          expect(
+            (await repository.findById(message.id))!.acknowledgementDeadline,
+            originalDeadline,
+          );
+          now = now.add(const Duration(seconds: 10));
+          sendStarted.complete();
+          return const GarminSendResult(
+            status: GarminSendStatus.deliveredToTransport,
+            requiresAcknowledgement: true,
+          );
+        });
+        final coordinator = _coordinator(
+          repository: repository,
+          directory: _FakeDeviceDirectory([source]),
+          sendGateway: send,
+          acknowledgements: acks,
+          modeGateway: mode,
+          now: () => now,
+        );
+        await coordinator.start();
+        final drain = coordinator.requestDrain(QueueDrainTrigger.startup);
+        await sendStarted.future;
+        await pumpEventQueue();
+        final expected = originalDeadline.add(const Duration(seconds: 10));
+        expect(mode.active.values.single, expected);
+        expect(
+          (await repository.findById(_id(1)))!.acknowledgementDeadline,
+          expected,
+        );
+        acks.add(_ack(_id(1), WatchAcknowledgementStatus.accepted));
+        await drain;
+        expect(
+          (await repository.findById(_id(1)))!.status,
+          SendQueueStatus.sent,
+        );
+        expect(mode.active, isEmpty);
+        await coordinator.dispose();
+        await acks.close();
+      },
+    );
+
+    test('stale admission denial leaves the original target pending', () async {
+      final now = DateTime.utc(2026, 8, 20, 12);
+      final source = _sessionDevice(GarminConnectionMode.wireless, 1);
+      final replacement = _sessionDevice(GarminConnectionMode.tethered, 2);
+      final repository = _MemoryQueueRepository();
+      final record = _pointRecord(_id(1), now, deviceId: source.id);
+      await repository.enqueue(record);
+      final mode = _LeaseModeGateway(replacement.transportSession!, () => now);
+      final send = _FakeSendGateway.success();
+      final acks = _FakeAcknowledgementGateway();
+      final coordinator = _coordinator(
+        repository: repository,
+        directory: _FakeDeviceDirectory([source]),
+        sendGateway: send,
+        acknowledgements: acks,
+        modeGateway: mode,
+        now: () => now,
+      );
+      await coordinator.start();
+      await coordinator.requestDrain(QueueDrainTrigger.foreground);
+      final stored = (await repository.findById(record.id))!;
+      expect(stored.status, SendQueueStatus.pending);
+      expect(stored.deviceId, record.deviceId);
+      expect(stored.attemptCount, 0);
+      expect(send.callCount, 0);
+      await coordinator.dispose();
+      await acks.close();
+    });
+  });
+
   group('SendQueueDeliveryService', () {
     test(
       'startup drain does not block initialization and disposal awaits it',
@@ -811,12 +1407,15 @@ SendQueueDeliveryCoordinator _coordinator({
   required GarminSendGateway sendGateway,
   required GarminAcknowledgementGateway acknowledgements,
   required DateTime Function() now,
+  GarminTransportModeGateway modeGateway =
+      const UnsupportedGarminTransportModeGateway(),
 }) {
   return SendQueueDeliveryCoordinator(
     repository: repository,
     deviceDirectory: directory,
     sendGateway: sendGateway,
     acknowledgementGateway: acknowledgements,
+    transportModeGateway: modeGateway,
     clock: now,
     delay: (_) => Completer<void>().future,
   );
@@ -825,6 +1424,9 @@ SendQueueDeliveryCoordinator _coordinator({
 class _MemoryQueueRepository implements SendQueueRepository {
   final Map<String, SendQueueRecord> _records = {};
   var closeCount = 0;
+  Object? claimFailure;
+  Object? transitionFailure;
+  void Function()? onClaim;
 
   void seed(SendQueueRecord record) => _records[record.id] = record;
 
@@ -888,7 +1490,11 @@ class _MemoryQueueRepository implements SendQueueRepository {
     String messageId,
     DateTime now, {
     bool ignoreSchedule = false,
+    DateTime? acknowledgementDeadline,
   }) async {
+    onClaim?.call();
+    final error = claimFailure;
+    if (error != null) throw error;
     final record = _records[messageId];
     if (record == null || record.status != SendQueueStatus.pending) return null;
     if (!ignoreSchedule && record.nextAttemptAt?.isAfter(now) == true) {
@@ -898,6 +1504,7 @@ class _MemoryQueueRepository implements SendQueueRepository {
       status: SendQueueStatus.sending,
       updatedAt: now,
       attemptCount: record.attemptCount + 1,
+      acknowledgementDeadline: acknowledgementDeadline,
       clearNextAttemptAt: true,
     );
     _records[messageId] = claimed;
@@ -908,9 +1515,18 @@ class _MemoryQueueRepository implements SendQueueRepository {
   Future<SendQueueRecord> saveTransition(
     SendQueueRecord record, {
     required Set<SendQueueStatus> expectedStatuses,
+    SendQueueRecord? expectedRecord,
   }) async {
+    final error = transitionFailure;
+    if (error != null) throw error;
     final current = _records[record.id];
-    if (current == null || !expectedStatuses.contains(current.status)) {
+    if (current == null ||
+        !expectedStatuses.contains(current.status) ||
+        (expectedRecord != null &&
+            (current.attemptCount != expectedRecord.attemptCount ||
+                current.updatedAt != expectedRecord.updatedAt ||
+                current.acknowledgementDeadline !=
+                    expectedRecord.acknowledgementDeadline))) {
       throw const QueueStorageException(
         QueueStorageErrorCode.invalidTransition,
         'Invalid transition.',
@@ -964,6 +1580,12 @@ class _FakeDeviceDirectory extends ChangeNotifier
   GarminDeviceId? get defaultDeviceId => _devices.firstOrNull?.id;
 
   @override
+  GarminConnectionMode get transportMode => GarminConnectionMode.wireless;
+
+  @override
+  bool get isTransportTransitioning => false;
+
+  @override
   DeviceDirectoryEmptyReason? get emptyReason => null;
 
   @override
@@ -1015,13 +1637,16 @@ class _FakeSendGateway implements GarminSendGateway {
   )
   _send;
   var callCount = 0;
+  final List<GarminTransportAdmission?> admissions = [];
 
   @override
   Future<GarminSendResult> sendMessage({
     required GarminDeviceId deviceId,
     required MessageEnvelope message,
+    GarminTransportAdmission? admission,
   }) {
     callCount += 1;
+    admissions.add(admission);
     return _send(deviceId, message);
   }
 }
@@ -1052,6 +1677,119 @@ class _FakeAcknowledgementGateway implements GarminAcknowledgementGateway {
 
   @override
   Stream<GarminAcknowledgementEvent> get events => _controller.stream;
+}
+
+GarminDevice _sessionDevice(GarminConnectionMode mode, int generation) {
+  return GarminDevice(
+    id: GarminDeviceId(
+      mode == GarminConnectionMode.wireless
+          ? 'physical:12345'
+          : 'tethered:12345',
+    ),
+    name: mode == GarminConnectionMode.wireless ? 'Watch' : 'Simulator',
+    reachability: DeviceReachability.reachable,
+    companionInstallState: mode == GarminConnectionMode.wireless
+        ? CompanionInstallState.installed
+        : CompanionInstallState.unknown,
+    transportMode: mode,
+    sessionGeneration: generation,
+    transportEndpointReady: true,
+  );
+}
+
+class _LeaseModeGateway implements GarminTransportModeGateway {
+  _LeaseModeGateway(GarminTransportSession session, this.clock)
+    : state = GarminTransportState(session: session, isTransitioning: false);
+
+  final DateTime Function() clock;
+  GarminTransportState state;
+  final active = <GarminTransportAdmission, DateTime>{};
+  final released = <GarminTransportAdmission>[];
+  Future<void> Function()? onAcquire;
+  Future<void> Function(GarminTransportAdmission)? onRelease;
+  var _tokenCount = 0;
+  GarminConnectionMode? _nextMode;
+  Completer<GarminTransportState>? _switching;
+
+  @override
+  bool get isSupported => true;
+
+  @override
+  Future<GarminTransportState> getState() async => state;
+
+  @override
+  Stream<GarminTransportState> get stateUpdates => const Stream.empty();
+
+  @override
+  Future<GarminTransportState> setMode(GarminConnectionMode mode) {
+    state = GarminTransportState(session: state.session, isTransitioning: true);
+    _nextMode = mode;
+    final switching = Completer<GarminTransportState>();
+    _switching = switching;
+    expire();
+    return switching.future;
+  }
+
+  @override
+  Future<GarminTransportAdmission?> acquireAdmission({
+    required GarminDeviceId deviceId,
+    required GarminTransportSession session,
+    required String messageId,
+    required DateTime deadline,
+  }) async {
+    expire();
+    if (state.isTransitioning ||
+        state.session != session ||
+        !deadline.isAfter(clock())) {
+      return null;
+    }
+    final admission = (
+      session: session,
+      deviceId: deviceId,
+      messageId: messageId,
+      token: '${++_tokenCount}',
+    );
+    active[admission] = deadline;
+    await onAcquire?.call();
+    return admission;
+  }
+
+  @override
+  Future<bool> updateAdmissionDeadline(
+    GarminTransportAdmission admission,
+    DateTime deadline,
+  ) async {
+    expire();
+    if (!active.containsKey(admission) || !deadline.isAfter(clock())) {
+      return false;
+    }
+    active[admission] = deadline;
+    return true;
+  }
+
+  @override
+  Future<bool> releaseAdmission(GarminTransportAdmission admission) async {
+    await onRelease?.call(admission);
+    expire();
+    if (active.remove(admission) == null) return false;
+    released.add(admission);
+    expire();
+    return true;
+  }
+
+  void expire() {
+    active.removeWhere((_, deadline) => !deadline.isAfter(clock()));
+    final nextMode = _nextMode;
+    if (active.isEmpty && nextMode != null) {
+      state = GarminTransportState(
+        session: (mode: nextMode, generation: state.session.generation + 1),
+        isTransitioning: false,
+      );
+      _switching!.complete(state);
+      _nextMode = null;
+      _switching = null;
+    }
+  }
 }
 
 class _FakeBackgroundScheduler implements BackgroundSendScheduler {

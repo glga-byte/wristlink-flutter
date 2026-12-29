@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../devices/presentation/device_presentation_models.dart';
 import '../../payloads/message_contract.dart';
 import '../data/send_queue_repository.dart';
 import '../domain/send_queue_record.dart';
@@ -309,13 +310,17 @@ class _QueueRecordRow extends StatelessWidget {
 }
 
 String _detail(SendQueueRecord record) {
+  final isSimulator = isTetheredDeliveryTarget(record.deviceId);
+  final prefix = isSimulator ? 'Point · Connect IQ Simulator' : 'Point';
+  final targetKind = isSimulator ? 'simulator' : 'watch';
   final failure = record.failure;
-  if (failure != null) return 'Point · ${failure.message}';
+  if (failure != null) return '$prefix · ${failure.message}';
   return switch (record.status) {
-    SendQueueStatus.pending => 'Point · retry when watch reconnects',
-    SendQueueStatus.sending => 'Point · waiting for watch acknowledgement',
-    SendQueueStatus.sent => 'Point · sent to watch',
-    SendQueueStatus.failed => 'Point · delivery failed',
+    SendQueueStatus.pending => '$prefix · retry when $targetKind reconnects',
+    SendQueueStatus.sending =>
+      '$prefix · waiting for $targetKind acknowledgement',
+    SendQueueStatus.sent => '$prefix · sent to $targetKind',
+    SendQueueStatus.failed => '$prefix · delivery failed',
   };
 }
 

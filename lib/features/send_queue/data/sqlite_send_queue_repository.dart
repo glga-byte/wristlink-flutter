@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:sqflite/sqflite.dart';
 
 import '../../devices/domain/garmin_device.dart';
+import '../../devices/domain/garmin_device_id_codec.dart';
 import '../../payloads/message_contract.dart';
 import '../domain/send_queue_record.dart';
 import 'send_queue_repository.dart';
@@ -15,6 +16,7 @@ class SqliteSendQueueRepository implements SendQueueRepository {
 
   static const schemaVersion = 2;
   static const defaultDatabaseName = 'wristlink-send-queue.db';
+  static const _deviceIdCodec = GarminDeviceIdCodec();
 
   final String path;
   final DatabaseFactory _databaseFactory;
@@ -129,6 +131,15 @@ CREATE TABLE send_queue_quarantine (
       );
     }
     record.message.validate();
+    try {
+      _deviceIdCodec.toRaw(record.deviceId!);
+    } on GarminDeviceIdCodecException catch (error) {
+      throw QueueStorageException(
+        QueueStorageErrorCode.invalidTransition,
+        error.message,
+        cause: error,
+      );
+    }
     try {
       await _db.transaction((transaction) async {
         await transaction.insert(
@@ -282,6 +293,7 @@ CREATE TABLE send_queue_quarantine (
     String messageId,
     DateTime now, {
     bool ignoreSchedule = false,
+    DateTime? acknowledgementDeadline,
   }) async {
     final nowUtc = now.toUtc();
     final claimed = await _db.transaction((transaction) async {
@@ -304,12 +316,16 @@ CREATE TABLE send_queue_quarantine (
         await _quarantineRow(transaction, rows.single, error);
         return null;
       }
+      final deadlineAssignment = acknowledgementDeadline == null ? 'NULL' : '?';
       final count = await transaction.rawUpdate(
         "UPDATE send_queue SET status = 'sending', updated_at = ?, "
-        'attempt_count = attempt_count + 1, next_attempt_at = NULL '
+        'attempt_count = attempt_count + 1, next_attempt_at = NULL, '
+        'acknowledgement_deadline = $deadlineAssignment '
         "WHERE message_id = ? AND status = 'pending'$scheduleClause",
         <Object?>[
           nowUtc.millisecondsSinceEpoch,
+          if (acknowledgementDeadline != null)
+            acknowledgementDeadline.millisecondsSinceEpoch,
           messageId,
           if (!ignoreSchedule) nowUtc.millisecondsSinceEpoch,
         ],
@@ -331,6 +347,7 @@ CREATE TABLE send_queue_quarantine (
   Future<SendQueueRecord> saveTransition(
     SendQueueRecord record, {
     required Set<SendQueueStatus> expectedStatuses,
+    SendQueueRecord? expectedRecord,
   }) async {
     if (expectedStatuses.isEmpty) {
       throw const QueueStorageException(
@@ -339,11 +356,24 @@ CREATE TABLE send_queue_quarantine (
       );
     }
     final placeholders = List.filled(expectedStatuses.length, '?').join(',');
+    final snapshotDeadline = expectedRecord?.acknowledgementDeadline;
+    final snapshotClause = expectedRecord == null
+        ? ''
+        : ' AND attempt_count = ? AND updated_at = ? '
+              'AND acknowledgement_deadline ${snapshotDeadline == null ? 'IS NULL' : '= ?'}';
     final count = await _db.update(
       'send_queue',
       _row(record)..remove('message_id'),
-      where: 'message_id = ? AND status IN ($placeholders)',
-      whereArgs: [record.id, ...expectedStatuses.map((status) => status.name)],
+      where: 'message_id = ? AND status IN ($placeholders)$snapshotClause',
+      whereArgs: [
+        record.id,
+        ...expectedStatuses.map((status) => status.name),
+        if (expectedRecord != null) ...[
+          expectedRecord.attemptCount,
+          expectedRecord.updatedAt.millisecondsSinceEpoch,
+          if (snapshotDeadline != null) snapshotDeadline.millisecondsSinceEpoch,
+        ],
+      ],
     );
     if (count != 1) {
       throw QueueStorageException(
@@ -372,6 +402,7 @@ CREATE TABLE send_queue_quarantine (
         clearAcknowledgementDeadline: true,
       ),
       expectedStatuses: const {SendQueueStatus.failed},
+      expectedRecord: current,
     );
   }
 
@@ -405,6 +436,8 @@ CREATE TABLE send_queue_quarantine (
 
   SendQueueRecord _record(Map<String, Object?> row) {
     final rawEnvelope = jsonDecode(row['envelope_json']! as String);
+    final deviceId = GarminDeviceId(row['device_id']! as String);
+    _deviceIdCodec.toRaw(deviceId);
     final rawFailureCode = row['failure_code'] as String?;
     final failureCode = rawFailureCode == null
         ? null
@@ -429,7 +462,7 @@ CREATE TABLE send_queue_quarantine (
         row['updated_at']! as int,
         isUtc: true,
       ),
-      deviceId: GarminDeviceId(row['device_id']! as String),
+      deviceId: deviceId,
       attemptCount: row['attempt_count']! as int,
       failure: failureCode == null
           ? null

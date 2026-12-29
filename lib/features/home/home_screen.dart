@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../devices/domain/device_directory.dart';
+import '../devices/domain/garmin_transport.dart';
 import '../devices/presentation/device_presentation_models.dart';
 
 class SendScreen extends StatelessWidget {
@@ -47,8 +48,12 @@ class SendScreen extends StatelessWidget {
       animation: deviceDirectory,
       builder: (context, _) {
         final textTheme = Theme.of(context).textTheme;
+        final isSimulator =
+            deviceDirectory.transportMode == GarminConnectionMode.tethered;
+        final isTransitioning = deviceDirectory.isTransportTransitioning;
         final readiness = mapShareConfirmReadiness(
           deviceDirectory.resolveSendTarget(),
+          transportMode: deviceDirectory.transportMode,
         );
 
         return SafeArea(
@@ -56,8 +61,12 @@ class SendScreen extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
             children: [
               Text(
-                readiness.canSend
+                isTransitioning
+                    ? garminConnectionSwitching
+                    : readiness.canSend
                     ? 'READY ON ${readiness.foundWatchLabel.toUpperCase().replaceAll(' FOUND', '')}'
+                    : isSimulator
+                    ? 'SIMULATOR CONNECTION NEEDED'
                     : 'WATCH SETUP NEEDED',
                 style: textTheme.labelMedium?.copyWith(
                   color: const Color(0xFF2F7D80),
@@ -67,7 +76,7 @@ class SendScreen extends StatelessWidget {
               ),
               const SizedBox(height: 8),
               Text(
-                'Send to watch',
+                isSimulator ? 'Send to simulator' : 'Send to watch',
                 style: textTheme.displaySmall?.copyWith(
                   fontWeight: FontWeight.w800,
                   color: const Color(0xFF111111),

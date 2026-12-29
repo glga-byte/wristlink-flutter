@@ -65,6 +65,7 @@ class MemorySendQueueRepository implements SendQueueRepository {
     String messageId,
     DateTime now, {
     bool ignoreSchedule = false,
+    DateTime? acknowledgementDeadline,
   }) async {
     final record = _records[messageId];
     if (record == null || record.status != SendQueueStatus.pending) return null;
@@ -77,6 +78,7 @@ class MemorySendQueueRepository implements SendQueueRepository {
       status: SendQueueStatus.sending,
       updatedAt: now,
       attemptCount: record.attemptCount + 1,
+      acknowledgementDeadline: acknowledgementDeadline,
       clearFailure: true,
     );
     _records[messageId] = claimed;
@@ -87,9 +89,16 @@ class MemorySendQueueRepository implements SendQueueRepository {
   Future<SendQueueRecord> saveTransition(
     SendQueueRecord record, {
     required Set<SendQueueStatus> expectedStatuses,
+    SendQueueRecord? expectedRecord,
   }) async {
     final current = _records[record.id];
-    if (current == null || !expectedStatuses.contains(current.status)) {
+    if (current == null ||
+        !expectedStatuses.contains(current.status) ||
+        (expectedRecord != null &&
+            (current.attemptCount != expectedRecord.attemptCount ||
+                current.updatedAt != expectedRecord.updatedAt ||
+                current.acknowledgementDeadline !=
+                    expectedRecord.acknowledgementDeadline))) {
       throw const QueueStorageException(
         QueueStorageErrorCode.invalidTransition,
         'Invalid transition.',

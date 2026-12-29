@@ -1,3 +1,5 @@
+import 'garmin_transport.dart';
+
 enum DeviceReachability { reachable, nearby, offline, sending, failed, unknown }
 
 enum CompanionInstallState { installed, missing, unknown }
@@ -61,6 +63,9 @@ class GarminDevice {
     required this.companionInstallState,
     this.metadata = const GarminDeviceMetadata(),
     this.isDefault = false,
+    this.transportMode = GarminConnectionMode.wireless,
+    this.sessionGeneration,
+    this.transportEndpointReady = false,
   });
 
   final GarminDeviceId id;
@@ -69,11 +74,29 @@ class GarminDevice {
   final CompanionInstallState companionInstallState;
   final GarminDeviceMetadata metadata;
   final bool isDefault;
+  final GarminConnectionMode transportMode;
+
+  /// This generation is live native evidence and is not restored from storage.
+  final int? sessionGeneration;
+  final bool transportEndpointReady;
+
+  GarminTransportSession? get transportSession {
+    final generation = sessionGeneration;
+    return generation == null
+        ? null
+        : (mode: transportMode, generation: generation);
+  }
+
+  bool isFromSession(GarminTransportSession session) =>
+      transportSession == session;
 
   DeviceReadiness get readiness {
     return deriveDeviceReadiness(
       reachability: reachability,
       companionInstallState: companionInstallState,
+      transportMode: transportMode,
+      transportEndpointReady:
+          transportSession != null && transportEndpointReady,
     );
   }
 
@@ -86,6 +109,10 @@ class GarminDevice {
     CompanionInstallState? companionInstallState,
     GarminDeviceMetadata? metadata,
     bool? isDefault,
+    GarminConnectionMode? transportMode,
+    int? sessionGeneration,
+    bool clearTransportSession = false,
+    bool? transportEndpointReady,
   }) {
     return GarminDevice(
       id: id ?? this.id,
@@ -95,6 +122,13 @@ class GarminDevice {
           companionInstallState ?? this.companionInstallState,
       metadata: metadata ?? this.metadata,
       isDefault: isDefault ?? this.isDefault,
+      transportMode: transportMode ?? this.transportMode,
+      sessionGeneration: clearTransportSession
+          ? null
+          : sessionGeneration ?? this.sessionGeneration,
+      transportEndpointReady: clearTransportSession
+          ? false
+          : transportEndpointReady ?? this.transportEndpointReady,
     );
   }
 }
@@ -102,7 +136,16 @@ class GarminDevice {
 DeviceReadiness deriveDeviceReadiness({
   required DeviceReachability reachability,
   required CompanionInstallState companionInstallState,
+  GarminConnectionMode transportMode = GarminConnectionMode.wireless,
+  bool transportEndpointReady = false,
 }) {
+  if (transportMode == GarminConnectionMode.tethered) {
+    return reachability == DeviceReachability.reachable &&
+            transportEndpointReady
+        ? DeviceReadiness.ready
+        : DeviceReadiness.unavailable;
+  }
+
   if (reachability == DeviceReachability.sending ||
       reachability == DeviceReachability.failed) {
     return DeviceReadiness.testing;

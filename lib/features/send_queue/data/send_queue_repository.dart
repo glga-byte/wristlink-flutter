@@ -68,11 +68,13 @@ abstract interface class SendQueueRepository {
     String messageId,
     DateTime now, {
     bool ignoreSchedule = false,
+    DateTime? acknowledgementDeadline,
   });
 
   Future<SendQueueRecord> saveTransition(
     SendQueueRecord record, {
     required Set<SendQueueStatus> expectedStatuses,
+    SendQueueRecord? expectedRecord,
   });
 
   Future<SendQueueRecord> retryFailed(String messageId, DateTime now);
@@ -100,6 +102,7 @@ class UnsupportedSendQueueRepository implements SendQueueRepository {
     String messageId,
     DateTime now, {
     bool ignoreSchedule = false,
+    DateTime? acknowledgementDeadline,
   }) async => _unsupported();
 
   @override
@@ -131,5 +134,6 @@ class UnsupportedSendQueueRepository implements SendQueueRepository {
   Future<SendQueueRecord> saveTransition(
     SendQueueRecord record, {
     required Set<SendQueueStatus> expectedStatuses,
+    SendQueueRecord? expectedRecord,
   }) async => _unsupported();
 }

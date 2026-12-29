@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../devices/domain/device_directory.dart';
+import '../../devices/presentation/device_presentation_models.dart';
 import '../../payloads/message_contract.dart';
 import '../../send_queue/domain/send_queue_record.dart';
 import '../../send_queue/presentation/send_queue_controller.dart';
@@ -223,16 +224,16 @@ _PointStatusModel _statusModel(
 ) {
   final payload = record.message.payload as PointPayload;
   final pointName = payload.label ?? 'Point';
-  final target = directory.devices
-      .where((device) => device.id == record.deviceId)
-      .firstOrNull;
-  final targetName = target?.name ?? 'Selected watch';
+  final targetName = mapDeliveryTargetName(record.deviceId, directory.devices);
+  final targetKind = isTetheredDeliveryTarget(record.deviceId)
+      ? 'simulator'
+      : 'watch';
   return switch (record.status) {
     SendQueueStatus.pending => _PointStatusModel(
       title: 'Point queued',
       headline: '$targetName is not reachable.',
       message:
-          'WristLink saved $pointName and will retry in the background when the watch reconnects.',
+          'WristLink saved $pointName and will retry in the background when the $targetKind reconnects.',
       label: 'queued',
       cardColor: const Color(0xFF111111),
       foregroundColor: Colors.white,
@@ -250,7 +251,7 @@ _PointStatusModel _statusModel(
     SendQueueStatus.sent => _PointStatusModel(
       title: 'Point sent',
       headline: '$pointName reached $targetName.',
-      message: 'The watch accepted this point.',
+      message: 'The $targetKind accepted this point.',
       label: 'sent',
       cardColor: const Color(0xFFE8F3F1),
       foregroundColor: const Color(0xFF111111),
@@ -258,7 +259,7 @@ _PointStatusModel _statusModel(
     ),
     SendQueueStatus.failed => _PointStatusModel(
       title: 'Point failed',
-      headline: _failureHeadline(record.failure?.code),
+      headline: _failureHeadline(record.failure?.code, targetKind),
       message: record.failure?.message ?? 'Delivery failed.',
       label: 'failed',
       cardColor: const Color(0xFFFFF7F7),
@@ -268,11 +269,13 @@ _PointStatusModel _statusModel(
   };
 }
 
-String _failureHeadline(SendQueueFailureCode? code) => switch (code) {
-  SendQueueFailureCode.deliveryOutcomeUnknown => 'Delivery outcome is unknown.',
-  SendQueueFailureCode.payloadTooLarge => 'The point content is too long.',
-  SendQueueFailureCode.companionMissing => 'Companion app setup is needed.',
-  SendQueueFailureCode.rejected ||
-  SendQueueFailureCode.unsupported => 'The watch rejected this point.',
-  _ => 'The point could not be delivered.',
-};
+String _failureHeadline(SendQueueFailureCode? code, String targetKind) =>
+    switch (code) {
+      SendQueueFailureCode.deliveryOutcomeUnknown =>
+        'Delivery outcome is unknown.',
+      SendQueueFailureCode.payloadTooLarge => 'The point content is too long.',
+      SendQueueFailureCode.companionMissing => 'Companion app setup is needed.',
+      SendQueueFailureCode.rejected || SendQueueFailureCode.unsupported =>
+        'The $targetKind rejected this point.',
+      _ => 'The point could not be delivered.',
+    };
